@@ -76,7 +76,7 @@ test('quotaWindows：snake_case 与 cap 字段同样认', () => {
     expires_at: Math.floor(NOW / 1000),
     user_quota: { total: 50, used: 10, unit: 'credits' },
   })
-  assert.equal(out.plan, 'personal_standard')
+  assert.equal(out.plan, 'Free', '免费版显示成 Free，不暴露内部 id')
   assert.equal(out.until, new Date(NOW).toISOString())
   assert.equal(out.windows[0].amount, 10)
   assert.equal(out.windows[0].limit, 50)

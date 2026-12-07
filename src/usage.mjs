@@ -81,7 +81,8 @@ export function quotaWindows(payload) {
   }
   const out = { windows: [] }
   const userType = payload.userType ?? payload.user_type
-  if (typeof userType === 'string' && userType) out.plan = userType
+  // 与社区 qoder-auth 插件一致：免费版在 Magpie 里显示成 Free 而不是内部 id。
+  if (typeof userType === 'string' && userType) out.plan = userType === 'personal_standard' ? 'Free' : userType
 
   const expiresAt = toEpochMs(payload.expiresAt ?? payload.expires_at)
   if (expiresAt !== undefined) out.until = new Date(expiresAt).toISOString()
