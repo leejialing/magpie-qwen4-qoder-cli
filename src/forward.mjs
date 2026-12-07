@@ -139,9 +139,19 @@ export function createForwarder(userConfig = {}) {
   const auth = config.auth
   if (!auth || typeof auth.getAccessToken !== 'function') throw new Error('createForwarder 需要 QoderAuth 实例')
   const fixedGateway = config.gatewayBaseUrl ? String(config.gatewayBaseUrl).replace(/\/+$/, '') : undefined
-  // 网关地址跟随 auth.region 动态解析：QoderAuth 首次读凭证时可能把 region
-  // 从缺省 cn 纠正成账号实际地域（如 global），固定缓存会把 global token 发到 CN 网关。
-  const currentGatewayBaseUrl = () => fixedGateway ?? regionEndpoints(normalizeRegion(auth.region)).gatewayBaseUrl.replace(/\/+$/, '')
+  // 网关地址跟随 auth.region 动态解析：QoderAuth 首次读凭证时会把 region
+  // 从缺省 cn 纠正成账号实际地域（如 global）。解析前先逼一次读盘，
+  // 否则进程冷启动（account 还没被读过）会拿 cn 网关配 global token，
+  // 首个目录请求必然 401 TOKEN_EXPIRE。
+  const resolvedRegion = () => {
+    try {
+      void auth.account
+    } catch {
+      // 没有可用凭证：沿用当前 region，让真正发请求的地方报错。
+    }
+    return normalizeRegion(auth.region)
+  }
+  const currentGatewayBaseUrl = () => fixedGateway ?? regionEndpoints(resolvedRegion()).gatewayBaseUrl.replace(/\/+$/, '')
   const fetchImpl = config.fetchImpl ?? fetch
 
   const stats = {

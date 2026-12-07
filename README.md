@@ -136,6 +136,7 @@ magpie accounts | grep qwen4    # 应看到已登录标记
 - **图片输入** —— `image_url` / `input_image` 内容块，data URL 直接内联，http(s) URL 自动下载转 data URL；最多 4 张、单张 20 MB。
 - **真实 usage** —— 上游 input/output/total tokens，含缓存命中与思考 token 明细。
 - **实时模型目录** —— 登录后拉取 qcode 目录，上下文上限、视觉能力、思考档位、免费标记都以目录为准；拉取失败退回内置表。
+- **额度可见** —— Magpie 账号页直接显示 Qoder 的 credits 余额（套餐池 / 加量包分开列），不用再开终端敲 `/usage`。
 - **凭证自动维护** —— 过期前 5 分钟刷新；上游 401 强制刷新重试一次；single-flight 防并发重复刷新；原子写回 + 冲突检测，不会覆盖 qwen CLI 刚轮换的凭证。
 - **安全卫生** —— 错误消息脱敏（dt-/drt-/Bearer/sk- 片段不回传，含错误 code 字段与目录拉取日志）；上游错误体限长截断；不记录 prompt；图片外链仅允许公网 http(s)（回环/内网/云元数据地址与解析到内网的域名一律拒绝，重定向逐跳校验，响应必须是 image/*）；付费模型默认拒绝（402），需显式开启自动确认。
 
@@ -191,6 +192,7 @@ Magpie / 外层 Agent（DSH 等）
 | `MAGPIE_QWEN_UPSTREAM_IDLE_MS` | `600000` | 上游流空闲超时（低于常见客户端 600s idle 限制时请调小） |
 | `MAGPIE_QWEN_AUTO_CONFIRM_PAID` | 关 | 设为 `1` 时自动确认付费模型（**会扣付费额度，慎用**） |
 | `MAGPIE_QWEN_CATALOG_TIMEOUT_MS` | `5000` | 模型目录拉取超时 |
+| `MAGPIE_QWEN_QUOTA_TIMEOUT_MS` | `8000` | 额度查询超时（Magpie 账号页刷新时调用） |
 | `MAGPIE_QWEN_DEBUG` | 关 | 设为 `1` 时把思考档位元数据写到临时日志（不记 prompt） |
 
 0.x 的 `QWEN_CODE_BIN`、`MAGPIE_QWEN_CLI_TIMEOUT_MS` 已移除（不再有 CLI 进程）。
@@ -200,6 +202,7 @@ Magpie / 外层 Agent（DSH 等）
 - **401 / 提示重新登录** —— Qwen Code 登录失效。运行 `qwen` → `/auth` 重新登录；插件会自动刷新写回，一般无需重启 Magpie。
 - **402 model_paid_confirm_required** —— 该模型消耗付费额度，插件默认拒绝。换 `qfmodel`，或确认愿意付费后设 `MAGPIE_QWEN_AUTO_CONFIRM_PAID=1`。
 - **模型列表只有内置几个 / 拉目录失败** —— 多为凭证过期或网络问题；先看 `qwen` 能否正常对话，再看日志里的目录告警。
+- **额度显示查询失败** —— 账号页的 error 会写明原因（HTTP 状态或凭证错误）；手动核对：`curl -H "Authorization: Bearer $(jq -r '.accounts[0].access_token' ~/.qwen/qoder_oauth_creds.json)" https://openapi.qoder.sh/api/v2/quota/usage`（国际区再加 `-H 'X-Qoder-Region: 2'`）。
 - **模型回话但不动手（不调工具）** —— 确认外层 Agent 真的把 `tools` 传进来了；本插件原生转发工具，不再做 prompt 注入。
 - **思考档位不生效** —— 模型不支持的档位会被就近钳制（如 Qwen4-Max 的 medium→high），看 `MAGPIE_QWEN_DEBUG=1` 的档位日志。
 - **图片报错** —— 仅支持 data: 与 http(s): 来源，最多 4 张、单张 20 MB；模型需支持视觉（目录 `is_vl`）。
@@ -208,7 +211,7 @@ Magpie / 外层 Agent（DSH 等）
 ## 限制
 
 - **非官方**：不是阿里/Qwen 官方插件；走的是 Qwen Code 客户端同款网关接口，接口变更可能随时需要跟进。
-- **额度在 Qwen Code 侧**：精确余额请在 Qwen Code 终端里 `/usage` 查看；免费额度是限时活动，以官方为准。
+- **额度是 Qoder Credits**：账号页显示的是 Qoder 的 `/api/v2/quota/usage` 余额（套餐池 + 加量包），免费体验额度仍以 Qwen Code 终端 `/usage` 为准。
 - **思考历史不回传**：上游 Responses 协议需要加密 reasoning 项才能跨轮 replay，本插件不保存也不伪造，历史轮次的思考内容会被丢弃（正文与工具调用完整保留）；assistant 历史里的图片块同样不转发。
 - **文件由外层 Agent 写**：插件只返回 `tool_calls`，DSH/Magpie 执行 `write`/`edit`；插件本身不直接改磁盘文件（凭证写回除外）。
 - **音视频/PDF 输入暂不支持**。

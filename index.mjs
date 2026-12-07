@@ -18,6 +18,7 @@
 import { QoderAuth } from './src/qoder-auth.mjs'
 import { fetchModelCatalog } from './src/catalog.mjs'
 import { createForwarder } from './src/forward.mjs'
+import { fetchQuotaUsage } from './src/usage.mjs'
 import {
   ALIAS_MODEL,
   DUMMY_BASE,
@@ -140,13 +141,30 @@ export async function QwenCodeDirectPlugin() {
           return { error: 'Add an account with any value (for example: local)', signIn: 'kept' }
         }
         const status = auth.status()
-        return {
-          plan: 'Qwen Code limited-free (direct)',
+        const base = {
           user: status.userName || status.userId || 'local Qwen Code',
-          // 健康账号不带 error，避免 Magpie 账号页常驻报错；余额提示见 README。
-          ...(status.hasAccount ? {} : { error: status.error }),
-          windows: [],
-          resets: [],
+          signIn: 'kept',
+        }
+        // 没有凭证时不查额度：直接把原因告诉 Magpie。
+        if (!status.hasAccount) {
+          return { ...base, plan: 'Qwen Code limited-free (direct)', error: status.error, windows: [], resets: [] }
+        }
+        // 额度来自 Qoder 的 /api/v2/quota/usage（Qwen Code 免费额度也走这个池）。
+        // 查询失败不冒充"没有额度"：带 error 让人能看见原因，窗口留空。
+        try {
+          const quota = await fetchQuotaUsage({
+            auth,
+            timeoutMs: envNumber('MAGPIE_QWEN_QUOTA_TIMEOUT_MS', 8_000),
+          })
+          return { ...base, plan: quota.plan ?? 'Qwen Code limited-free (direct)', ...quota }
+        } catch (error) {
+          return {
+            ...base,
+            plan: 'Qwen Code limited-free (direct)',
+            error: `额度查询失败：${error?.message ?? error}`,
+            windows: [],
+            resets: [],
+          }
         }
       },
     },
