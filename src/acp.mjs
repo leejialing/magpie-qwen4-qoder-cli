@@ -34,10 +34,10 @@ const MAX_LINE_BUFFER_BYTES = 16 * 1024 * 1024
  * 让 ACP 子进程使用当前账号的 Qoder PAT。
  *
  * qodercli 的 `QODER_PERSONAL_ACCESS_TOKEN` 会覆盖它自己的设备登录态；PAT 账号
- * （`key` 为 `pt-…`）走自己的额度与地域，本地 OAuth 账号（`key: 'local'`）才回退
- * 到 qodercli 已保存的登录。返回新对象，不修改 baseEnv。
+ * （`personalToken`/`account.key` 为 `pt-…`）走自己的额度与地域，本地 OAuth
+ * 账号才回退到 qodercli 已保存的登录。返回新对象，不修改 baseEnv。
  *
- * @param {{ key?: unknown } | null | undefined} authLike
+ * @param {{ personalToken?: unknown, key?: unknown, account?: { key?: unknown } } | null | undefined} authLike
  * @param {Record<string, string | undefined>} [baseEnv]
  * @returns {Record<string, string | undefined>}
  */
