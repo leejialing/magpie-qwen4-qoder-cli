@@ -23,12 +23,23 @@ import {
   translateAcpUpdate,
 } from '../src/acp-forward.mjs'
 import {
+  BRIDGE_MCP_PREFIX,
+  BRIDGE_SERVER_NAME,
   ToolBridge,
   mcpInputSchema,
   mcpToolName,
   openaiToolsToMcpTools,
   toolResult,
 } from '../src/mcp-bridge.mjs'
+import {
+  SHADOWABLE_NATIVE_TOOLS,
+  acpLaunchArgs,
+  clientIntent,
+  isNativeToolShadowEnabled,
+  nativeToolSettings,
+  nativeToolShadow,
+  toolIntent,
+} from '../src/native-tools.mjs'
 import { magpieModel } from '../src/models.mjs'
 import { QwenCodeDirectPlugin, _internal, createRouterFetch } from '../index.mjs'
 
@@ -235,7 +246,7 @@ test('mcp-bridge：schema 映射、随机 token 路径鉴权、initialize / tool
   bridge.setTools(mapped)
   await bridge.start()
   try {
-    assert.equal(bridge.serverEntry.name, 'magpie')
+    assert.equal(bridge.serverEntry.name, 'client-tools')
     assert.equal(bridge.serverEntry.type, 'http')
     assert.match(bridge.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/[0-9a-f]{48}$/)
 
@@ -266,7 +277,7 @@ test('mcp-bridge：schema 映射、随机 token 路径鉴权、initialize / tool
       body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} }),
     })
     const initJson = await initRes.json()
-    assert.equal(initJson.result.serverInfo.name, 'magpie')
+    assert.equal(initJson.result.serverInfo.name, 'client-tools')
 
     const notifRes = await fetch(bridge.url, {
       method: 'POST',
@@ -435,7 +446,7 @@ test('ACP + MCP 完整工具回环（流式）：mcpServers 传递、request_per
               { optionId: 'proceed_once', kind: 'allow_once' },
               { optionId: 'cancel', kind: 'reject_once' },
             ],
-            toolCall: { title: 'Allow MCP tool magpie/echo_probe?' },
+            toolCall: { title: 'Allow MCP tool client-tools/echo_probe?' },
           },
         })
       } else if (msg.id === 500 && !msg.method) {
@@ -519,7 +530,7 @@ test('ACP + MCP 完整工具回环（流式）：mcpServers 传递、request_per
 
     // 核对 mcpServers 与 permission 应答。
     assert.equal(sessionMcpServers.length, 1)
-    assert.equal(sessionMcpServers[0].name, 'magpie')
+    assert.equal(sessionMcpServers[0].name, 'client-tools')
     assert.equal(sessionMcpServers[0].type, 'http')
     assert.deepEqual(permissionReply, { outcome: { outcome: 'selected', optionId: 'proceed_once' } })
     assert.deepEqual(mcpToolsListed.map((t) => t.name), ['echo_probe'])
@@ -782,4 +793,102 @@ test('plugin.auth.usage：按账号读 plan，企业账号显示 enterprise 而�
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('native-tools：同意图匹配、不同意图不注入、allow 开关与不带 tools 时不注入、--settings JSON 结构正确', () => {
+  assert.equal(BRIDGE_SERVER_NAME, 'client-tools')
+  assert.equal(BRIDGE_MCP_PREFIX, 'mcp__client-tools__')
+  assert.deepEqual(SHADOWABLE_NATIVE_TOOLS, ['Read', 'Write', 'Edit', 'MultiEdit', 'Bash', 'Glob', 'Grep', 'WebFetch', 'WebSearch'])
+  assert.equal(toolIntent('read_file'), 'read')
+  assert.equal(clientIntent('shell'), 'bash')
+
+  // 同意图匹配（read_file→Read、shell→Bash、write_text→Write、grep→Grep），不同意图（echo_probe / run_command）不匹配。
+  const shadow = nativeToolShadow([
+    { name: 'read_file' },
+    { name: 'shell' },
+    { name: 'write_text' },
+    { name: 'grep' },
+    { name: 'echo_probe' },
+    { name: 'run_command' },
+  ])
+  assert.deepEqual(shadow, [
+    { native: 'Read', client: 'read_file' },
+    { native: 'Write', client: 'write_text' },
+    { native: 'Bash', client: 'shell' },
+    { native: 'Grep', client: 'grep' },
+  ])
+
+  // 生成的 --settings JSON 结构正确：hooks.PreToolUse[].matcher + deny + 指向 mcp__client-tools__<tool>。
+  const settingsStr = nativeToolSettings(shadow)
+  assert.ok(settingsStr)
+  const parsed = JSON.parse(settingsStr)
+  assert.ok(Array.isArray(parsed.hooks?.PreToolUse))
+  assert.equal(parsed.hooks.PreToolUse.length, 4)
+  const bashRule = parsed.hooks.PreToolUse.find((r) => r.matcher === 'Bash')
+  assert.ok(bashRule)
+  assert.equal(bashRule.hooks[0].type, 'command')
+  assert.match(bashRule.hooks[0].command, /permissionDecision.*deny/)
+  assert.match(bashRule.hooks[0].command, /mcp__client-tools__shell/)
+
+  // 不带 tools 时不注入 --settings。
+  assert.deepEqual(acpLaunchArgs({ tools: [] }), ['--acp'])
+
+  // 不同意图工具（echo_probe / run_command）不注入 --settings。
+  assert.deepEqual(acpLaunchArgs({ tools: [{ name: 'echo_probe' }, { name: 'run_command' }] }), ['--acp'])
+
+  // 带 MAGPIE_QWEN_ACP_NATIVE_TOOLS=allow 时不注入 --settings。
+  assert.equal(isNativeToolShadowEnabled({ MAGPIE_QWEN_ACP_NATIVE_TOOLS: 'allow' }), false)
+  assert.equal(isNativeToolShadowEnabled({}), true)
+  assert.deepEqual(
+    acpLaunchArgs({ tools: [{ name: 'bash' }], env: { MAGPIE_QWEN_ACP_NATIVE_TOOLS: 'allow' } }),
+    ['--acp'],
+  )
+
+  // 默认开启且存在同意图工具时注入 --settings <json>。
+  const args = acpLaunchArgs({ tools: [{ name: 'bash' }], env: {} })
+  assert.equal(args[0], '--acp')
+  assert.equal(args[1], '--settings')
+  const injected = JSON.parse(args[2])
+  assert.equal(injected.hooks.PreToolUse[0].matcher, 'Bash')
+  assert.match(injected.hooks.PreToolUse[0].hooks[0].command, /mcp__client-tools__bash/)
+})
+
+test('ACP 转发器启动参数：带 bash 客户端工具时传 --settings，不带 tools 或 allow 时不传', async () => {
+  const spawnedArgs = []
+  const spawnImpl = (_bin, args) => {
+    spawnedArgs.push(args)
+    const { child } = makeFakeChild((msg, io) => {
+      if (msg.method === 'initialize') io.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+      else if (msg.method === 'session/new') io.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-args', models: { currentModelId: 'dmodel' } } })
+      else if (msg.method === 'session/prompt') io.send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } } })
+    })
+    return child
+  }
+
+  const fw1 = createAcpForwarder({ spawnImpl, env: {}, logger: { info() {}, warn() {}, error() {} } })
+  await fw1.chat({
+    model: 'dmodel',
+    stream: false,
+    tools: [{ type: 'function', function: { name: 'bash', parameters: { type: 'object', properties: { command: { type: 'string' } } } } }],
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  await fw1.chat({ model: 'dmodel', stream: false, messages: [{ role: 'user', content: 'hi' }] })
+
+  const fwAllow = createAcpForwarder({
+    spawnImpl,
+    env: { MAGPIE_QWEN_ACP_NATIVE_TOOLS: 'allow' },
+    logger: { info() {}, warn() {}, error() {} },
+  })
+  await fwAllow.chat({
+    model: 'dmodel',
+    stream: false,
+    tools: [{ type: 'function', function: { name: 'bash', parameters: { type: 'object', properties: { command: { type: 'string' } } } } }],
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+
+  assert.equal(spawnedArgs.length, 3)
+  assert.equal(spawnedArgs[0][1], '--settings')
+  assert.equal(JSON.parse(spawnedArgs[0][2]).hooks.PreToolUse[0].matcher, 'Bash')
+  assert.deepEqual(spawnedArgs[1], ['--acp'])
+  assert.deepEqual(spawnedArgs[2], ['--acp'])
 })

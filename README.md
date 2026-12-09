@@ -167,8 +167,8 @@ Qoder 的 HTTP 网关（`/api/v1/responses`）仅开放 `qcode` 分类的 3 个�
 
 | 能力 | HTTP 腿（`qmodel_latest` / `qmodel_38max` / `qfmodel`，含 `qwen4-max` 别名） | ACP 腿（其余 17 个模型，如 `dmodel` / `smodel` / `cmodel` 等） |
 |---|---|---|
-| 协议路径 | 直连 `{gateway}/api/v1/responses` | 本地子进程 `qodercli --acp` + 每会话本地 MCP 桥接（`127.0.0.1` 随机端口 + 随机 token 路径） |
-| 工具调用 | 原生 Responses function tools → OpenAI `tool_calls` | 请求的 `tools` 暴露为本地 MCP server（`mcpServers`），`tools/call` 挂起并映射为 OpenAI `tool_calls`，客户端回填 `role: tool` 后在同一会话内继续 |
+| 协议路径 | 直连 `{gateway}/api/v1/responses` | 本地子进程 `qodercli --acp` + 每会话本地 MCP 桥接（`client-tools`，`127.0.0.1` 随机端口 + 随机 token 路径） |
+| 工具调用 | 原生 Responses function tools → OpenAI `tool_calls` | 请求的 `tools` 暴露为本地 `client-tools` MCP server（`mcpServers`），同意图内置工具经 `--settings` `PreToolUse` hook 遮蔽引导改用 `mcp__client-tools__*`，`tools/call` 挂起并映射为 OpenAI `tool_calls`，客户端回填 `role: tool` 后在同一会话内继续 |
 | 思考流 | **原生逐 token `reasoning_content` + 思考强度钳制** | 仅透传 ACP 实际下发的思考块（无强度钳制） |
 | 失败兜底 | 退回内置模型表 | `qodercli` 未安装或 `initialize` 超时时打印告警并回退现有 HTTP 目录，不影响插件启动 |
 
@@ -211,6 +211,7 @@ Magpie / 外层 Agent（DSH 等）
 | `QODERCLI_BIN` | `qodercli` | ACP 通道使用的 `qodercli` 可执行文件路径 |
 | `MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS` | `15000` | ACP `initialize` 握手超时 |
 | `MAGPIE_QWEN_ACP_PROMPT_TIMEOUT_MS` | `300000` | ACP 单次 `session/prompt` 超时 |
+| `MAGPIE_QWEN_ACP_NATIVE_TOOLS` | 未设置（开启遮蔽） | 设为 `allow` 时关闭 ACP 通道的 `--settings` native 工具遮蔽 |
 
 0.x 的 `QWEN_CODE_BIN`、`MAGPIE_QWEN_CLI_TIMEOUT_MS` 已移除（不再有 CLI 进程）。
 

@@ -3,7 +3,7 @@
  *
  * 用于 HTTP Responses 通道不支持的 17 个模型（dmodel / smodel / cmodel 等）：
  * - 当请求携带 `body.tools` 时，为本次会话启动一次性本地 `ToolBridge`（127.0.0.1 随机端口 + 随机 token 路径），
- *   通过 `session/new` 的 `mcpServers: [bridge.serverEntry]`（name: `magpie`）交给 qodercli；
+ *   通过 `session/new` 的 `mcpServers: [bridge.serverEntry]`（name: `client-tools`）交给 qodercli；
  * - 模型决定调工具时，qodercli 发 `session/request_permission` → 客户端回 `allow_once`（如 `proceed_once`）→
  *   qodercli 回调 MCP `tools/call` → 插件挂起该 MCP 调用并把 OpenAI `tool_calls`（`finish_reason: "tool_calls"`）
  *   返回给调用方；
@@ -18,7 +18,8 @@ import {
   DEFAULT_ACP_REQUEST_TIMEOUT_MS,
 } from './acp.mjs'
 import { sanitizeText } from './forward.mjs'
-import { ToolBridge, openaiToolsToMcpTools } from './mcp-bridge.mjs'
+import { BRIDGE_SERVER_NAME, ToolBridge, openaiToolsToMcpTools } from './mcp-bridge.mjs'
+import { acpLaunchArgs } from './native-tools.mjs'
 import { ALIAS_MODEL, PROVIDER, newCallId, resolveUpstreamModel } from './models.mjs'
 import { contentText } from './translate.mjs'
 
@@ -272,8 +273,7 @@ export function createAcpForwarder(userConfig = {}) {
     : (opts) => new AcpClient(opts)
   const makeBridge = typeof config.createBridge === 'function'
     ? config.createBridge
-    : (onCall) => new ToolBridge(onCall, { name: 'magpie' })
-
+    : (onCall) => new ToolBridge(onCall, { name: BRIDGE_SERVER_NAME })
   /** 挂起等待客户端回填的 MCP 工具调用（callId → call）。 */
   const heldCalls = new Map()
   /** 所有尚未结束的会话轮次（用于 close() 统一清理）。 */
@@ -484,9 +484,14 @@ export function createAcpForwarder(userConfig = {}) {
       await bridge.start()
     }
 
+    const launchArgs = acpLaunchArgs({
+      baseArgs: Array.isArray(config.args) ? config.args : ['--acp'],
+      tools: mcpTools,
+      env: config.env ?? process.env,
+    })
     const client = makeClient({
       bin: config.bin,
-      args: config.args,
+      args: launchArgs,
       cwd: config.cwd,
       initTimeoutMs: config.initTimeoutMs,
       requestTimeoutMs: config.requestTimeoutMs,

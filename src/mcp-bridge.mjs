@@ -16,6 +16,10 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 const PROTOCOL_VERSION = '2025-06-18'
 const MAX_BODY_BYTES = 8 * 1024 * 1024
 const TOOL_NAME_LIMIT = 64
+/** 默认 MCP server 名称（与 magpie-codebuddy-cli 一致，避免与用户 ~/.qoder/settings.json 里的 magpie hub 重名）。 */
+export const BRIDGE_SERVER_NAME = 'client-tools'
+/** qodercli 暴露给模型的 MCP 工具名前缀。 */
+export const BRIDGE_MCP_PREFIX = `mcp__${BRIDGE_SERVER_NAME}__`
 
 /** 把客户端工具名归一成 MCP 允许的字符集 `[A-Za-z0-9_-]`（最多 64 字符）。 */
 export function mcpToolName(name) {
@@ -119,9 +123,8 @@ export class ToolBridge {
    */
   constructor(onCall, options = {}) {
     this.#onCall = onCall
-    this.#name = typeof options.name === 'string' && options.name.trim() ? options.name.trim() : 'magpie'
+    this.#name = typeof options.name === 'string' && options.name.trim() ? options.name.trim() : BRIDGE_SERVER_NAME
   }
-
   get token() {
     return this.#token
   }
@@ -139,7 +142,7 @@ export class ToolBridge {
     return this.port ? `http://127.0.0.1:${this.port}${this.path}` : ''
   }
 
-  /** 传给 ACP `session/new` 的 `mcpServers` 条目（name 默认 `magpie`）。 */
+  /** 传给 ACP `session/new` 的 `mcpServers` 条目（name 默认 `client-tools`）。 */
   get serverEntry() {
     return {
       name: this.#name,
