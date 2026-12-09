@@ -6,6 +6,7 @@ import {
   ACP_DESCRIPTION_NOTE,
   AcpClient,
   HTTP_MODELS,
+  choosePermissionOption,
   createJsonRpcLineParser,
   fetchAcpModels,
   isAcpEnabled,
@@ -15,13 +16,19 @@ import {
   parseAcpModelDescription,
 } from '../src/acp.mjs'
 import {
-  ACP_TOOLS_UNSUPPORTED_NOTICE,
   createAcpForwarder,
   mapAcpStopReason,
   mapAcpUsage,
   messagesToAcpPrompt,
   translateAcpUpdate,
 } from '../src/acp-forward.mjs'
+import {
+  ToolBridge,
+  mcpInputSchema,
+  mcpToolName,
+  openaiToolsToMcpTools,
+  toolResult,
+} from '../src/mcp-bridge.mjs'
 import { magpieModel } from '../src/models.mjs'
 import { QwenCodeDirectPlugin, _internal, createRouterFetch } from '../index.mjs'
 
@@ -99,7 +106,28 @@ test('createJsonRpcLineParser：超过缓冲上限抛错', () => {
   assert.throws(() => parser.push('a'.repeat(40)), /行缓冲超过/)
 })
 
-test('parseAcpModelDescription 与 modelsFromAcpCatalog：解析 Vision/倍率、保留 HTTP 元数据、给 ACP 模型加能力标注', () => {
+test('choosePermissionOption：优先 allow_once，其次 allow 类，否则返回 null（cancelled）', () => {
+  assert.equal(
+    choosePermissionOption([
+      { optionId: 'proceed_always', kind: 'allow_always' },
+      { optionId: 'proceed_once', kind: 'allow_once' },
+      { optionId: 'cancel', kind: 'reject_once' },
+    ]),
+    'proceed_once',
+  )
+  assert.equal(
+    choosePermissionOption([
+      { optionId: 'allow_all', kind: 'allow_always' },
+      { optionId: 'cancel', kind: 'reject_once' },
+    ]),
+    'allow_all',
+  )
+  assert.equal(choosePermissionOption([{ optionId: 'cancel', kind: 'reject_once' }]), null)
+  assert.equal(choosePermissionOption([]), null)
+  assert.equal(choosePermissionOption(undefined), null)
+})
+
+test('parseAcpModelDescription 与 modelsFromAcpCatalog：解析 Vision/倍率、保留 HTTP 元数据、ACP 描述不含纯对话限制', () => {
   assert.deepEqual(parseAcpModelDescription('Reasoning · Vision · New · 0.50x Credit'), {
     vision: true,
     reasoning: true,
@@ -127,11 +155,10 @@ test('parseAcpModelDescription 与 modelsFromAcpCatalog：解析 Vision/倍率�
   ])
 
   assert.deepEqual(models.map((m) => m.id), ['qmodel_latest', 'dmodel', 'mmodel_latest'])
-  // HTTP 腿模型保留 BUILTIN_MODELS 的 1M 上下文与思考档位。
   assert.equal(models[0].contextWindow, 1_000_000)
   assert.ok(models[0].reasoningEfforts.high)
-  // ACP 腿模型带明确说明，并能通过 magpieModel 暴露。
   assert.ok(models[1].description.includes(ACP_DESCRIPTION_NOTE))
+  assert.equal(models[1].description.includes('不可见'), false)
   assert.deepEqual(models[1].input, ['text', 'image'])
   assert.equal(models[1].priceFactor, 0.5)
   assert.equal(magpieModel(models[1]).description, models[1].description)
@@ -139,7 +166,7 @@ test('parseAcpModelDescription 与 modelsFromAcpCatalog：解析 Vision/倍率�
   assert.equal(modelFromAcpEntry({ modelId: 'constructor' }), undefined)
 })
 
-test('translateAcpUpdate：tool_call / tool_call_update 绝不映射成 OpenAI tool_calls', () => {
+test('translateAcpUpdate：ACP tool_call / tool_call_update 通知忽略（工具走 MCP 桥接）', () => {
   assert.deepEqual(
     translateAcpUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello' } }),
     { delta: { content: 'hello' } },
@@ -175,6 +202,105 @@ test('translateAcpUpdate：tool_call / tool_call_update 绝不映射成 OpenAI t
   assert.equal(translateAcpUpdate({ sessionUpdate: 'available_commands_update', availableCommands: [] }), null)
 })
 
+test('mcp-bridge：schema 映射、随机 token 路径鉴权、initialize / tools/list / tools/call', async () => {
+  assert.equal(mcpToolName('my.tool/v1'), 'my_tool_v1')
+  assert.deepEqual(mcpInputSchema(null), { type: 'object', properties: {}, additionalProperties: true })
+  assert.deepEqual(mcpInputSchema({ type: 'string' }), { type: 'object', properties: {}, additionalProperties: true })
+  assert.deepEqual(
+    mcpInputSchema({ type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }),
+    { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+  )
+  assert.deepEqual(toolResult('hello'), { content: [{ type: 'text', text: 'hello' }] })
+
+  const mapped = openaiToolsToMcpTools([
+    {
+      type: 'function',
+      function: {
+        name: 'echo_probe',
+        description: 'Echo a string',
+        parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+      },
+    },
+    { type: 'function', function: { name: 'no_schema' } },
+  ])
+  assert.equal(mapped.length, 2)
+  assert.deepEqual(mapped[0].inputSchema, { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] })
+  assert.deepEqual(mapped[1].inputSchema, { type: 'object', properties: {}, additionalProperties: true })
+
+  let seenCall = null
+  const bridge = new ToolBridge(async (name, args) => {
+    seenCall = { name, args }
+    return `ECHO:${args.text}`
+  })
+  bridge.setTools(mapped)
+  await bridge.start()
+  try {
+    assert.equal(bridge.serverEntry.name, 'magpie')
+    assert.equal(bridge.serverEntry.type, 'http')
+    assert.match(bridge.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp\/[0-9a-f]{48}$/)
+
+    // 错误路径返回 401。
+    const badPath = await fetch(`http://127.0.0.1:${bridge.port}/mcp/wrong`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    })
+    assert.equal(badPath.status, 401)
+
+    // GET 返回 405。
+    const getRes = await fetch(bridge.url, { method: 'GET' })
+    assert.equal(getRes.status, 405)
+
+    // server/discover 等未知方法回 -32601。
+    const discRes = await fetch(bridge.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'p1', method: 'server/discover' }),
+    })
+    assert.equal((await discRes.json()).error.code, -32601)
+
+    // initialize + notifications/initialized + tools/list + tools/call。
+    const initRes = await fetch(bridge.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} }),
+    })
+    const initJson = await initRes.json()
+    assert.equal(initJson.result.serverInfo.name, 'magpie')
+
+    const notifRes = await fetch(bridge.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    })
+    assert.equal(notifRes.status, 202)
+
+    const listRes = await fetch(bridge.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })
+    const listJson = await listRes.json()
+    assert.deepEqual(listJson.result.tools.map((t) => t.name), ['echo_probe', 'no_schema'])
+
+    const callRes = await fetch(bridge.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'echo_probe', arguments: { text: 'hello' } },
+      }),
+    })
+    const callJson = await callRes.json()
+    assert.deepEqual(seenCall, { name: 'echo_probe', args: { text: 'hello' } })
+    assert.deepEqual(callJson.result, { content: [{ type: 'text', text: 'ECHO:hello' }] })
+  } finally {
+    await bridge.close()
+  }
+})
+
 test('messagesToAcpPrompt / mapAcpStopReason / mapAcpUsage', () => {
   assert.deepEqual(messagesToAcpPrompt({ messages: [{ role: 'user', content: 'say ok' }] }), [
     { type: 'text', text: 'say ok' },
@@ -207,7 +333,7 @@ test('messagesToAcpPrompt / mapAcpStopReason / mapAcpUsage', () => {
   assert.equal(mapAcpUsage(null), null)
 })
 
-test('ACP 转发器（流式 + 假子进程）：含 tool_call 时 OpenAI chunk 不含 tool_calls，不伪造 reasoning_content，结束后回收子进程', async () => {
+test('ACP 转发器（纯文本流式 + 无 options 权限请求）：ACP tool_call 通知不生成 OpenAI tool_calls，不伪造 reasoning_content', async () => {
   let fakeRef = null
   const spawnImpl = () => {
     fakeRef = makeFakeChild((msg, io) => {
@@ -219,7 +345,6 @@ test('ACP 转发器（流式 + 假子进程）：含 tool_call 时 OpenAI chunk 
       } else if (msg.method === 'session/set_model') {
         io.send({ jsonrpc: '2.0', id: msg.id, result: {} })
       } else if (msg.method === 'session/prompt') {
-        // 模拟 CLI 自己执行了工具并请求权限，再输出文本。
         io.send({
           jsonrpc: '2.0',
           method: 'session/update',
@@ -236,7 +361,6 @@ test('ACP 转发器（流式 + 假子进程）：含 tool_call 时 OpenAI chunk 
             update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' },
           },
         })
-        // 服务端反向权限请求：客户端应自动回复取消，不能挂死。
         io.send({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { sessionId: 'sess-1' } })
         io.send({
           jsonrpc: '2.0',
@@ -267,7 +391,6 @@ test('ACP 转发器（流式 + 假子进程）：含 tool_call 时 OpenAI chunk 
   assert.equal(frames.at(-1), '[DONE]')
   const chunks = frames.filter((f) => f !== '[DONE]')
   assert.equal(chunks.map((c) => c.choices[0].delta.content ?? '').join(''), 'ok')
-  // 绝不含 tool_calls，也绝不伪造 reasoning_content。
   for (const chunk of chunks) {
     assert.equal('tool_calls' in chunk.choices[0].delta, false)
     assert.equal('reasoning_content' in chunk.choices[0].delta, false)
@@ -279,38 +402,224 @@ test('ACP 转发器（流式 + 假子进程）：含 tool_call 时 OpenAI chunk 
   assert.ok(fakeRef.received.some((m) => m.id === 99 && m.result?.outcome?.outcome === 'cancelled'))
 })
 
-test('ACP 转发器（带 tools 请求 + 非流式）：开头给出可读提示且不返回 tool_calls', async () => {
+test('ACP + MCP 完整工具回环（流式）：mcpServers 传递、request_permission 回 proceed_once、tools/call → tool_calls、回填续跑', async () => {
+  let fakeRef = null
+  let sessionMcpServers = null
+  let permissionReply = null
+  let mcpToolsListed = null
+  let mcpToolAnswer = null
+
   const spawnImpl = () => {
-    const { child } = makeFakeChild((msg, io) => {
-      if (msg.method === 'initialize') io.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
-      else if (msg.method === 'session/new') io.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's2', models: { currentModelId: 'dmodel' } } })
-      else if (msg.method === 'session/prompt') {
+    let promptId = null
+    let mcpUrl = null
+    fakeRef = makeFakeChild((msg, io) => {
+      if (msg.method === 'initialize') {
+        io.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+      } else if (msg.method === 'session/new') {
+        sessionMcpServers = msg.params.mcpServers
+        mcpUrl = sessionMcpServers?.[0]?.url
+        io.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-mcp', models: { currentModelId: 'auto' } } })
+      } else if (msg.method === 'session/set_model') {
+        io.send({ jsonrpc: '2.0', id: msg.id, result: {} })
+      } else if (msg.method === 'session/prompt') {
+        promptId = msg.id
+        // 模拟 CLI 发起 session/request_permission，拿到批准后调本地 MCP server。
         io.send({
           jsonrpc: '2.0',
-          method: 'session/update',
-          params: { sessionId: 's2', update: { sessionUpdate: 'tool_call', toolCallId: 't1', kind: 'execute' } },
+          id: 500,
+          method: 'session/request_permission',
+          params: {
+            sessionId: 'sess-mcp',
+            options: [
+              { optionId: 'proceed_always', kind: 'allow_always' },
+              { optionId: 'proceed_once', kind: 'allow_once' },
+              { optionId: 'cancel', kind: 'reject_once' },
+            ],
+            toolCall: { title: 'Allow MCP tool magpie/echo_probe?' },
+          },
         })
-        io.send({
-          jsonrpc: '2.0',
-          method: 'session/update',
-          params: { sessionId: 's2', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } } },
+      } else if (msg.id === 500 && !msg.method) {
+        permissionReply = msg.result
+        // 权限获批后，假 CLI 真的走 HTTP 调 ToolBridge 的 tools/list 与 tools/call。
+        ;(async () => {
+          const listRes = await fetch(mcpUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+          })
+          mcpToolsListed = (await listRes.json()).result.tools
+
+          const callRes = await fetch(mcpUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 2,
+              method: 'tools/call',
+              params: { name: 'echo_probe', arguments: { text: 'hello-acp' } },
+            }),
+          })
+          const callJson = await callRes.json()
+          mcpToolAnswer = callJson.result.content[0].text
+
+          io.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'sess-mcp',
+              update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Final: ${mcpToolAnswer}` } },
+            },
+          })
+          io.send({
+            jsonrpc: '2.0',
+            id: promptId,
+            result: { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 8, totalTokens: 28 } },
+          })
+        })().catch((err) => {
+          io.send({ jsonrpc: '2.0', id: promptId, error: { code: -32000, message: String(err) } })
         })
-        io.send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 1, totalTokens: 6 } } })
       }
     })
-    return child
+    return fakeRef.child
   }
+
+  const tools = [
+    {
+      type: 'function',
+      function: {
+        name: 'echo_probe',
+        description: 'Echo probe tool',
+        parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+      },
+    },
+  ]
+  const forwarder = createAcpForwarder({ spawnImpl, logger: { info() {}, warn() {}, error() {}, debug() {} } })
+  try {
+    // 第一轮：触发工具调用，响应应返回 tool_calls 与 finish_reason=tool_calls。
+    const res1 = await forwarder.chat({
+      model: 'dmodel',
+      stream: true,
+      tools,
+      messages: [{ role: 'user', content: 'Call echo_probe with hello-acp' }],
+    })
+    assert.equal(res1.status, 200)
+    const frames1 = await readSse(res1)
+    assert.equal(frames1.at(-1), '[DONE]')
+    const chunks1 = frames1.filter((f) => f !== '[DONE]')
+    const toolChunk = chunks1.find((c) => Array.isArray(c.choices[0].delta.tool_calls))
+    assert.ok(toolChunk, '流式响应必须下发 delta.tool_calls')
+    const tc = toolChunk.choices[0].delta.tool_calls[0]
+    assert.equal(tc.type, 'function')
+    assert.equal(tc.function.name, 'echo_probe')
+    assert.deepEqual(JSON.parse(tc.function.arguments), { text: 'hello-acp' })
+    assert.equal(chunks1.at(-1).choices[0].finish_reason, 'tool_calls')
+    // 不应出现旧的“无法透传”提示。
+    const text1 = chunks1.map((c) => c.choices[0].delta.content ?? '').join('')
+    assert.equal(text1.includes('无法透传'), false)
+
+    // 核对 mcpServers 与 permission 应答。
+    assert.equal(sessionMcpServers.length, 1)
+    assert.equal(sessionMcpServers[0].name, 'magpie')
+    assert.equal(sessionMcpServers[0].type, 'http')
+    assert.deepEqual(permissionReply, { outcome: { outcome: 'selected', optionId: 'proceed_once' } })
+    assert.deepEqual(mcpToolsListed.map((t) => t.name), ['echo_probe'])
+    // 子进程此时仍在等待工具结果，不能提前杀掉。
+    assert.equal(fakeRef.child.killed, false)
+
+    // 第二轮：客户端回填 role=tool 结果，应唤醒挂起的 MCP tools/call 并继续输出最终答案。
+    const res2 = await forwarder.chat({
+      model: 'dmodel',
+      stream: true,
+      tools,
+      messages: [
+        { role: 'user', content: 'Call echo_probe with hello-acp' },
+        { role: 'assistant', content: null, tool_calls: [{ id: tc.id, type: 'function', function: tc.function }] },
+        { role: 'tool', tool_call_id: tc.id, content: 'ECHO-FROM-CLIENT: hello-acp' },
+      ],
+    })
+    assert.equal(res2.status, 200)
+    const frames2 = await readSse(res2)
+    assert.equal(frames2.at(-1), '[DONE]')
+    const chunks2 = frames2.filter((f) => f !== '[DONE]')
+    assert.equal(chunks2.map((c) => c.choices[0].delta.content ?? '').join(''), 'Final: ECHO-FROM-CLIENT: hello-acp')
+    assert.equal(chunks2.at(-1).choices[0].finish_reason, 'stop')
+    assert.deepEqual(chunks2.at(-1).usage, { prompt_tokens: 20, completion_tokens: 8, total_tokens: 28 })
+    assert.equal(mcpToolAnswer, 'ECHO-FROM-CLIENT: hello-acp')
+    assert.equal(fakeRef.child.killed, true, '整轮结束后子进程必须被回收')
+    assert.equal(forwarder.heldCalls.size, 0)
+  } finally {
+    forwarder.close()
+  }
+})
+
+test('ACP + MCP 完整工具回环（非流式）：message.tool_calls 与回填续跑', async () => {
+  let fakeRef = null
+  const spawnImpl = () => {
+    let mcpUrl = null
+    fakeRef = makeFakeChild((msg, io) => {
+      if (msg.method === 'initialize') io.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+      else if (msg.method === 'session/new') {
+        mcpUrl = msg.params.mcpServers?.[0]?.url
+        io.send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-agg', models: { currentModelId: 'dmodel' } } })
+      } else if (msg.method === 'session/prompt') {
+        const promptId = msg.id
+        ;(async () => {
+          const callRes = await fetch(mcpUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: { name: 'echo_probe', arguments: { text: 'non-stream' } },
+            }),
+          })
+          const text = (await callRes.json()).result.content[0].text
+          io.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 's-agg', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+          })
+          io.send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn', usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 } } })
+        })()
+      }
+    })
+    return fakeRef.child
+  }
+
+  const tools = [{ type: 'function', function: { name: 'echo_probe', parameters: { type: 'object', properties: { text: { type: 'string' } } } } }]
   const forwarder = createAcpForwarder({ spawnImpl, logger: { info() {}, warn() {}, error() {} } })
-  const response = await forwarder.chat({
-    model: 'dmodel',
-    stream: false,
-    tools: [{ type: 'function', function: { name: 'bash', parameters: {} } }],
-    messages: [{ role: 'user', content: 'hi' }],
-  })
-  assert.equal(response.status, 200)
-  const body = await response.json()
-  assert.equal(body.choices[0].message.content, `${ACP_TOOLS_UNSUPPORTED_NOTICE}done`)
-  assert.equal('tool_calls' in body.choices[0].message, false)
+  try {
+    const res1 = await forwarder.chat({
+      model: 'dmodel',
+      stream: false,
+      tools,
+      messages: [{ role: 'user', content: 'run probe' }],
+    })
+    const body1 = await res1.json()
+    assert.equal(body1.choices[0].finish_reason, 'tool_calls')
+    assert.equal(body1.choices[0].message.tool_calls.length, 1)
+    const tc = body1.choices[0].message.tool_calls[0]
+    assert.equal(tc.function.name, 'echo_probe')
+    assert.deepEqual(JSON.parse(tc.function.arguments), { text: 'non-stream' })
+
+    const res2 = await forwarder.chat({
+      model: 'dmodel',
+      stream: false,
+      tools,
+      messages: [
+        { role: 'user', content: 'run probe' },
+        { role: 'assistant', content: null, tool_calls: [tc] },
+        { role: 'tool', tool_call_id: tc.id, content: 'ECHO:non-stream' },
+      ],
+    })
+    const body2 = await res2.json()
+    assert.equal(body2.choices[0].finish_reason, 'stop')
+    assert.equal(body2.choices[0].message.content, 'ECHO:non-stream')
+    assert.equal(fakeRef.child.killed, true)
+  } finally {
+    forwarder.close()
+  }
 })
 
 test('fetchAcpModels 与超时/启动失败回退', async () => {
@@ -341,7 +650,6 @@ test('fetchAcpModels 与超时/启动失败回退', async () => {
   assert.deepEqual(models.map((m) => m.id), ['qmodel_latest', 'dmodel'])
   assert.equal(fake.child.killed, true)
 
-  // initialize 超时：抛 acp_timeout 且回收子进程。
   let slowFake = null
   const client = new AcpClient({
     initTimeoutMs: 30,
@@ -354,7 +662,6 @@ test('fetchAcpModels 与超时/启动失败回退', async () => {
   client.close()
   assert.equal(slowFake.child.killed, true)
 
-  // refreshAcpCatalog 失败时打 warn 并返回 null，不让插件启动失败。
   const warnings = []
   const fallback = await _internal.refreshAcpCatalog(null, {
     force: true,

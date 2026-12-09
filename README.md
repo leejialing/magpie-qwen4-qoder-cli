@@ -163,13 +163,13 @@ magpie accounts | grep qwen4    # 应看到已登录标记
 
 ## 双通道：HTTP 直接转发 vs ACP 通道
 
-Qoder 的 HTTP 网关（`/api/v1/responses`）仅开放 `qcode` 分类的 3 个模型；其余 17 个模型由插件通过本地 `qodercli --acp`（JSON-RPC over stdio）提供。两条腿按请求的模型自动分流：
+Qoder 的 HTTP 网关（`/api/v1/responses`）仅开放 `qcode` 分类的 3 个模型；其余 17 个模型由插件通过本地 `qodercli --acp`（JSON-RPC over stdio）提供。两条腿按请求的模型自动分流，**两条腿均支持客户端工具调用**：
 
 | 能力 | HTTP 腿（`qmodel_latest` / `qmodel_38max` / `qfmodel`，含 `qwen4-max` 别名） | ACP 腿（其余 17 个模型，如 `dmodel` / `smodel` / `cmodel` 等） |
 |---|---|---|
-| 协议路径 | 直连 `{gateway}/api/v1/responses` | 本地子进程 `qodercli --acp` |
-| 工具调用 | **原生 `tool_calls`**，工具由 Magpie / 外层 Agent 执行 | **纯对话**——客户端工具定义无法透传，工具由 `qodercli` 自行在会话目录执行，客户端不可见 |
-| 思考流 | 原生逐 token `reasoning_content` + 思考强度钳制 | 仅透传 ACP 实际下发的思考块（无强度钳制） |
+| 协议路径 | 直连 `{gateway}/api/v1/responses` | 本地子进程 `qodercli --acp` + 每会话本地 MCP 桥接（`127.0.0.1` 随机端口 + 随机 token 路径） |
+| 工具调用 | 原生 Responses function tools → OpenAI `tool_calls` | 请求的 `tools` 暴露为本地 MCP server（`mcpServers`），`tools/call` 挂起并映射为 OpenAI `tool_calls`，客户端回填 `role: tool` 后在同一会话内继续 |
+| 思考流 | **原生逐 token `reasoning_content` + 思考强度钳制** | 仅透传 ACP 实际下发的思考块（无强度钳制） |
 | 失败兜底 | 退回内置模型表 | `qodercli` 未安装或 `initialize` 超时时打印告警并回退现有 HTTP 目录，不影响插件启动 |
 
 若不需要 ACP 腿，设环境变量 `MAGPIE_QWEN_ACP=0` 即可退回纯 HTTP 模式；`QODERCLI_BIN` 可覆盖 `qodercli` 可执行路径。

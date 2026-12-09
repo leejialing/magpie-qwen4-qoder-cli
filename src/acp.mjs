@@ -4,8 +4,9 @@
  * Qoder HTTP 网关（/api/v1/responses）只放行 qcode 分类的 3 个模型
  * （qmodel_latest / qmodel_38max / qfmodel）；其余 17 个模型走 `qodercli --acp`。
  *
- * 注意：ACP 模型在客户端侧是纯对话——请求不能透传 per-request tools，
- * 工具调用由 qodercli 在会话 cwd 内自行执行，客户端只收到最终文本与思考。
+ * 工具调用通过本地 MCP 桥接（src/mcp-bridge.mjs）经 `session/new` 的 `mcpServers`
+ * 透传给 qodercli，CLI 经 `session/request_permission` 获批后回调 `tools/call`，
+ * 由插件转回 OpenAI `tool_calls` 交由外层客户端执行并回填。
  */
 import { spawn } from 'node:child_process'
 import os from 'node:os'
@@ -14,8 +15,8 @@ import { BUILTIN_MODELS, resolveUpstreamModel } from './models.mjs'
 /** 走现有 HTTP Responses 腿的 3 个 qcode 模型（保留原生工具调用与逐 token 思考）。 */
 export const HTTP_MODELS = new Set(['qmodel_latest', 'qmodel_38max', 'qfmodel'])
 
-/** ACP 通道的能力标注，写进模型 description 让选模型时可见。 */
-export const ACP_DESCRIPTION_NOTE = 'ACP：工具由 CLI 自行执行，客户端不可见'
+/** ACP 通道的能力标注，写进模型 description（两条腿均支持工具调用，差别在 HTTP 腿具备逐 token 思考流与档位钳制）。 */
+export const ACP_DESCRIPTION_NOTE = 'ACP 通道（支持工具调用）'
 
 /** 默认超时配置。 */
 export const DEFAULT_ACP_INIT_TIMEOUT_MS = 15_000
@@ -29,6 +30,25 @@ const DEFAULT_ACP_MAX_TOKENS = 128_000
 /** 单行 JSON-RPC 缓冲上限（16MB），避免异常子进程输出撑爆内存。 */
 const MAX_LINE_BUFFER_BYTES = 16 * 1024 * 1024
 
+
+/**
+ * 为 ACP `session/request_permission` 选择批准选项：
+ * 优先 `kind === 'allow_once'`；其次第一个 `kind` 以 `allow` 开头的选项；都没有则返回 null（由调用方回 cancelled）。
+ * @param {unknown} options
+ * @returns {string | null}
+ */
+export function choosePermissionOption(options) {
+  if (!Array.isArray(options) || options.length === 0) return null
+  const allowOnce = options.find(
+    (opt) => opt && typeof opt === 'object' && opt.kind === 'allow_once' && typeof opt.optionId === 'string' && opt.optionId,
+  )
+  if (allowOnce) return allowOnce.optionId
+  const anyAllow = options.find(
+    (opt) => opt && typeof opt === 'object' && typeof opt.kind === 'string' && opt.kind.startsWith('allow') && typeof opt.optionId === 'string' && opt.optionId,
+  )
+  if (anyAllow) return anyAllow.optionId
+  return null
+}
 /** 是否启用 ACP 腿（MAGPIE_QWEN_ACP=0 时整体关掉，退回纯 HTTP）。 */
 export function isAcpEnabled(env = process.env) {
   return String(env?.MAGPIE_QWEN_ACP ?? '').trim() !== '0'
@@ -124,7 +144,7 @@ export function parseAcpModelDescription(description) {
  *
  * - HTTP 腿的 3 个模型（qmodel_latest / qmodel_38max / qfmodel）优先合并 existingById
  *   （HTTP 目录或 BUILTIN_MODELS），保住真实 contextWindow / reasoningEfforts / isFree；
- * - 其余 ACP 模型在 description 里明确标注「ACP：工具由 CLI 自行执行，客户端不可见」。
+ * - 其余 ACP 模型在 description 里标注 ACP 通道能力。
  *
  * @param {Record<string, any>} entry
  * @param {{ httpModels?: Set<string>, existingById?: Map<string, Record<string, any>> }} [options]
@@ -333,10 +353,14 @@ export class AcpClient {
   _handleServerRequest(msg) {
     try {
       if (msg.method === 'session/request_permission') {
+        const optionId = choosePermissionOption(msg.params?.options)
+        const result = optionId
+          ? { outcome: { outcome: 'selected', optionId } }
+          : { outcome: { outcome: 'cancelled' } }
         this._writeJson({
           jsonrpc: '2.0',
           id: msg.id,
-          result: { outcome: { outcome: 'cancelled' } },
+          result,
         })
         return
       }
