@@ -42,8 +42,11 @@ const MAX_LINE_BUFFER_BYTES = 16 * 1024 * 1024
  * @returns {Record<string, string | undefined>}
  */
 export function acpEnvFor(authLike, baseEnv = process.env) {
-  const key = typeof authLike?.key === 'string' ? authLike.key.trim() : ''
-  if (!key.startsWith('pt-')) return baseEnv
+  // QoderPatAuth 暴露 personalToken，Magpie 的原始账号对象暴露 key；
+  // 本地 OAuth 的 QoderAuth 两者都没有 pt- 令牌，回退到 qodercli 自己的登录。
+  const candidates = [authLike?.personalToken, authLike?.key, authLike?.account?.key]
+  const key = candidates.find((value) => typeof value === 'string' && value.trim().startsWith('pt-'))?.trim() ?? ''
+  if (!key) return baseEnv
   return { ...baseEnv, QODER_PERSONAL_ACCESS_TOKEN: key }
 }
 

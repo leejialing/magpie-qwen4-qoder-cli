@@ -33,6 +33,9 @@ test('ACP 子进程环境：PAT 账号注入 QODER_PERSONAL_ACCESS_TOKEN，本�
   assert.equal(withPat.QODER_PERSONAL_ACCESS_TOKEN, 'pt-demo')
   assert.equal(withPat.PATH, '/bin')
   assert.equal(base.QODER_PERSONAL_ACCESS_TOKEN, undefined, '不得修改传入的 baseEnv')
+  // 账号注册表给的是 QoderPatAuth：令牌在 personalToken / account.key 上，没有顶层 key。
+  assert.equal(acpEnvFor({ personalToken: 'pt-registry' }, base).QODER_PERSONAL_ACCESS_TOKEN, 'pt-registry')
+  assert.equal(acpEnvFor({ account: { key: 'pt-account' } }, base).QODER_PERSONAL_ACCESS_TOKEN, 'pt-account')
   assert.equal(acpEnvFor({ type: 'api', key: 'local' }, base), base)
   assert.equal(acpEnvFor(null, base), base)
 })
