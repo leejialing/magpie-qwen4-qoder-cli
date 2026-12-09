@@ -52,9 +52,8 @@ export function toEpochMs(value) {
   return Math.trunc(number < 1e12 ? number * 1000 : number)
 }
 
-/** 取对象里的池（兼容 camelCase / snake_case）。 */
-function pickPool(source, camel, snake) {
-  const value = source[camel] !== undefined ? source[camel] : source[snake]
+/** 校验并解析单个池的额度数值（兼容 total / cap 与 used / remaining）。 */
+function parsePoolAmounts(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   const total = value.total ?? value.cap
   const used = value.used ?? (typeof value.remaining === 'number' && typeof total === 'number' ? total - value.remaining : undefined)
@@ -65,6 +64,37 @@ function pickPool(source, camel, snake) {
     used: Math.min(Math.max(used, 0), total),
     unit: typeof value.unit === 'string' && value.unit ? value.unit : 'credits',
   }
+}
+
+/** 取对象里的池（兼容 camelCase / snake_case）。 */
+function pickPool(source, camel, snake) {
+  const value = source[camel] !== undefined ? source[camel] : source[snake]
+  return parsePoolAmounts(value)
+}
+
+/** 专属积分包的展示名：displayLabels[dimension=title] zh-CN → en-US → name → Credits。 */
+function dedicatedPackageName(pkg) {
+  const labels = pkg.displayLabels ?? pkg.display_labels
+  if (Array.isArray(labels)) {
+    const title = labels.find((item) => item && typeof item === 'object' && item.dimension === 'title')
+    const i18n = title?.valueI18n ?? title?.value_i18n
+    if (i18n && typeof i18n === 'object') {
+      const zh = typeof i18n['zh-CN'] === 'string' ? i18n['zh-CN'].trim() : ''
+      if (zh) return zh
+      const en = typeof i18n['en-US'] === 'string' ? i18n['en-US'].trim() : ''
+      if (en) return en
+    }
+  }
+  const name = typeof pkg.name === 'string' ? pkg.name.trim() : ''
+  return name || 'Credits'
+}
+
+/** 专属积分包是否可用：available === false 或 status 非 ACTIVE（status 缺失视为可用）跳过。 */
+function isDedicatedPackageActive(pkg) {
+  if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) return false
+  if (pkg.available === false) return false
+  if (typeof pkg.status === 'string' && pkg.status !== '' && pkg.status !== 'QUOTA_DETAIL_STATUS_ACTIVE') return false
+  return true
 }
 
 /**
@@ -103,6 +133,28 @@ export function quotaWindows(payload) {
     if (camel === 'userQuota' && expiresAt !== undefined) window.resetsAt = new Date(expiresAt).toISOString()
     out.windows.push(window)
     pools.push({ window, ...pool })
+  }
+
+  const dedicated = payload.dedicatedResourcePackages ?? payload.dedicated_resource_packages
+  if (Array.isArray(dedicated)) {
+    for (const pkg of dedicated) {
+      if (!isDedicatedPackageActive(pkg)) continue
+      const pool = parsePoolAmounts(pkg)
+      if (!pool) continue
+      const window = {
+        name: dedicatedPackageName(pkg),
+        used: (100 * pool.used) / pool.total,
+        display: `${formatAmount(pool.used)} / ${formatAmount(pool.total)} ${pool.unit}`,
+        amount: pool.used,
+        limit: pool.total,
+        unit: pool.unit,
+      }
+      // 专属包的到期时间用包自己的 expiresAt，不套用外层套餐周期。
+      const pkgExpiresAt = toEpochMs(pkg.expiresAt ?? pkg.expires_at)
+      if (pkgExpiresAt !== undefined) window.resetsAt = new Date(pkgExpiresAt).toISOString()
+      out.windows.push(window)
+      pools.push({ window, ...pool })
+    }
   }
 
   if (pools.length > 1 && pools.every((pool) => pool.unit === pools[0].unit)) {
@@ -147,13 +199,14 @@ export function quotaWindows(payload) {
 export async function fetchQuotaUsage(options) {
   const { auth, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = options ?? {}
   if (!auth || typeof auth.getAccessToken !== 'function') throw new Error('缺少 Qoder 凭证管理器')
-  // 先读凭证：QoderAuth 会把 region 从缺省值纠正成账号实际地域。
+  // 先换/读令牌再定地域：PAT 账号换取 jobToken 后才知道地域，
+  // QoderAuth 读 account 时也会把缺省值纠正成账号实际地域。
+  const token = await auth.getAccessToken()
   const account = auth.account
   const region = normalizeRegion(options?.region ?? auth.region ?? account?.region)
   const base = String(
     options?.openApiBaseUrl ?? regionEndpoints(region).openApiBaseUrl,
   ).replace(/\/+$/, '')
-  const token = await auth.getAccessToken()
   const response = await fetchImpl(`${base}${QUOTA_PATH}`, {
     method: 'GET',
     headers: {

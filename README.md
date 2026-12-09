@@ -161,6 +161,19 @@ magpie accounts | grep qwen4    # 应看到已登录标记
 
 实际列表以登录后拉取的目录为准；输出上限默认 128K。
 
+## 双通道：HTTP 直接转发 vs ACP 通道
+
+Qoder 的 HTTP 网关（`/api/v1/responses`）仅开放 `qcode` 分类的 3 个模型；其余 17 个模型由插件通过本地 `qodercli --acp`（JSON-RPC over stdio）提供。两条腿按请求的模型自动分流：
+
+| 能力 | HTTP 腿（`qmodel_latest` / `qmodel_38max` / `qfmodel`，含 `qwen4-max` 别名） | ACP 腿（其余 17 个模型，如 `dmodel` / `smodel` / `cmodel` 等） |
+|---|---|---|
+| 协议路径 | 直连 `{gateway}/api/v1/responses` | 本地子进程 `qodercli --acp` |
+| 工具调用 | **原生 `tool_calls`**，工具由 Magpie / 外层 Agent 执行 | **纯对话**——客户端工具定义无法透传，工具由 `qodercli` 自行在会话目录执行，客户端不可见 |
+| 思考流 | 原生逐 token `reasoning_content` + 思考强度钳制 | 仅透传 ACP 实际下发的思考块（无强度钳制） |
+| 失败兜底 | 退回内置模型表 | `qodercli` 未安装或 `initialize` 超时时打印告警并回退现有 HTTP 目录，不影响插件启动 |
+
+若不需要 ACP 腿，设环境变量 `MAGPIE_QWEN_ACP=0` 即可退回纯 HTTP 模式；`QODERCLI_BIN` 可覆盖 `qodercli` 可执行路径。
+
 ## 工作原理
 
 ```text
@@ -194,6 +207,10 @@ Magpie / 外层 Agent（DSH 等）
 | `MAGPIE_QWEN_CATALOG_TIMEOUT_MS` | `5000` | 模型目录拉取超时 |
 | `MAGPIE_QWEN_QUOTA_TIMEOUT_MS` | `8000` | 额度查询超时（Magpie 账号页刷新时调用） |
 | `MAGPIE_QWEN_DEBUG` | 关 | 设为 `1` 时把思考档位元数据写到临时日志（不记 prompt） |
+| `MAGPIE_QWEN_ACP` | `1`（开启） | 设为 `0` 时关闭 ACP 腿，仅使用 HTTP 直接转发与 qcode 目录 |
+| `QODERCLI_BIN` | `qodercli` | ACP 通道使用的 `qodercli` 可执行文件路径 |
+| `MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS` | `15000` | ACP `initialize` 握手超时 |
+| `MAGPIE_QWEN_ACP_PROMPT_TIMEOUT_MS` | `300000` | ACP 单次 `session/prompt` 超时 |
 
 0.x 的 `QWEN_CODE_BIN`、`MAGPIE_QWEN_CLI_TIMEOUT_MS` 已移除（不再有 CLI 进程）。
 

@@ -151,7 +151,13 @@ export function createForwarder(userConfig = {}) {
     }
     return normalizeRegion(auth.region)
   }
-  const currentGatewayBaseUrl = () => fixedGateway ?? regionEndpoints(resolvedRegion()).gatewayBaseUrl.replace(/\/+$/, '')
+  // 每个请求可能属于不同账号（不同地域），网关地址必须按该账号的 region 算。
+  const gatewayBaseUrlFor = (authLike) => {
+    if (fixedGateway) return fixedGateway
+    const region = authLike && typeof authLike.region === 'string' ? authLike.region : resolvedRegion()
+    return regionEndpoints(normalizeRegion(region)).gatewayBaseUrl.replace(/\/+$/, '')
+  }
+  const currentGatewayBaseUrl = () => gatewayBaseUrlFor(auth)
   const fetchImpl = config.fetchImpl ?? fetch
 
   const stats = {
@@ -172,7 +178,7 @@ export function createForwarder(userConfig = {}) {
 
   const currentModels = () => (Array.isArray(config.models) && config.models.length > 0 ? config.models : BUILTIN_MODELS)
 
-  const upstreamUrl = () => `${currentGatewayBaseUrl()}/api/v1/responses?${new URLSearchParams({ AgentId: config.agentId }).toString()}`
+  const upstreamUrl = (authLike) => `${gatewayBaseUrlFor(authLike)}/api/v1/responses?${new URLSearchParams({ AgentId: config.agentId }).toString()}`
 
   function upstreamHeaders(token, requestId, sessionId, forcePaidConfirmation) {
     const headers = {
@@ -207,16 +213,16 @@ export function createForwarder(userConfig = {}) {
   }
 
   /** 调上游；401 刷新重试一次；付费确认按配置处理。失败抛带 statusCode 的错误。 */
-  async function callUpstream(payload, { sessionId, requestId, signal, forcePaidConfirmation = false, retriedAuth = false }) {
+  async function callUpstream(payload, { sessionId, requestId, signal, forcePaidConfirmation = false, retriedAuth = false, requestAuth = auth }) {
     if (signal?.aborted) throw Object.assign(new Error('请求已中止'), { name: 'AbortError' })
     let token
     try {
-      token = await auth.getAccessToken({ forceRefresh: retriedAuth })
+      token = await requestAuth.getAccessToken({ forceRefresh: retriedAuth })
     } catch (error) {
       const message = error instanceof QoderAuthError ? error.message : `获取 Qoder 凭证失败：${error?.message ?? error}`
       throw Object.assign(new Error(sanitizeText(message)), { statusCode: 401, code: error instanceof QoderAuthError ? error.code : 'auth_failed' })
     }
-    const upstream = await fetchImpl(upstreamUrl(), {
+    const upstream = await fetchImpl(upstreamUrl(requestAuth), {
       method: 'POST',
       headers: upstreamHeaders(token, requestId, sessionId, forcePaidConfirmation),
       body: JSON.stringify(payload),
@@ -233,7 +239,7 @@ export function createForwarder(userConfig = {}) {
       } catch {
         // 忽略
       }
-      return callUpstream(payload, { sessionId, requestId: randomUUID(), signal, forcePaidConfirmation, retriedAuth: true })
+      return callUpstream(payload, { sessionId, requestId: randomUUID(), signal, forcePaidConfirmation, retriedAuth: true, requestAuth })
     }
     if (!upstream.ok) {
       const text = await readErrorBody(upstream)
@@ -242,7 +248,7 @@ export function createForwarder(userConfig = {}) {
         if (config.autoConfirmPaid === true && !forcePaidConfirmation) {
           stats.paidRetries += 1
           logger.warn?.(`[${PROVIDER}] 上游要求付费确认，autoConfirmPaid=true，附带 Cosy-Paid-Confirmed 重试一次`)
-          return callUpstream(payload, { sessionId, requestId: randomUUID(), signal, forcePaidConfirmation: true })
+          return callUpstream(payload, { sessionId, requestId: randomUUID(), signal, forcePaidConfirmation: true, requestAuth })
         }
         throw Object.assign(
           new Error(`模型 ${payload.model} 需要付费确认（MODEL_PAID_CONFIRM_REQUIRED）：该模型会消耗付费额度，插件默认不自动确认。请换用免费模型（qfmodel），或设置环境变量 MAGPIE_QWEN_AUTO_CONFIRM_PAID=1。`),
@@ -420,12 +426,14 @@ export function createForwarder(userConfig = {}) {
   }
 
   /** 一次 Chat Completions 请求 → Response。 */
-  async function chat(body, { signal, sessionHint } = {}) {
+  async function chat(body, { signal, sessionHint, requestAuth, models } = {}) {
     stats.requests += 1
     stats.lastRequestAt = new Date().toISOString()
     const requestedModel = typeof body?.model === 'string' ? body.model : ''
     const upstreamId = resolveUpstreamModel(requestedModel)
-    const modelInfo = findModel(currentModels(), upstreamId)
+    // 目录按账号各不相同：调用方传了就用它，否则用全局缓存。
+    const requestModels = Array.isArray(models) && models.length > 0 ? models : currentModels()
+    const modelInfo = findModel(requestModels, upstreamId)
       ?? (upstreamId === DEFAULT_UPSTREAM_MODEL ? findModel(BUILTIN_MODELS, DEFAULT_UPSTREAM_MODEL) : undefined)
 
     // 客户端信号与内部中止（流 cancel / 空闲超时）合并后交给上游 fetch。
@@ -453,7 +461,7 @@ export function createForwarder(userConfig = {}) {
       const sessionId = deriveSessionId(body, sessionHint)
       const requestId = randomUUID()
       logger.info?.(`[${PROVIDER}] 直接转发 model=${upstreamId} effort=${effort} tools=${toolCount} stream=${Boolean(body?.stream)}`)
-      const upstream = await callUpstream(payload, { sessionId, requestId, signal: combined })
+      const upstream = await callUpstream(payload, { sessionId, requestId, signal: combined, requestAuth: requestAuth ?? auth })
       if (body?.stream) return streamResponse(upstream, { requestedModel, controller })
       const response = await aggregateResponse(upstream, { requestedModel, controller })
       stats.success += 1
@@ -469,8 +477,8 @@ export function createForwarder(userConfig = {}) {
   }
 
   /** /v1/models：当前模型表（含别名）。 */
-  function modelsResponse() {
-    const models = currentModels()
+  function modelsResponse(modelsOverride) {
+    const models = Array.isArray(modelsOverride) && modelsOverride.length > 0 ? modelsOverride : currentModels()
     const data = models.map((model) => ({
       id: model.id,
       object: 'model',
@@ -487,9 +495,9 @@ export function createForwarder(userConfig = {}) {
   }
 
   /** Magpie loader 的自定义 fetch 入口。 */
-  async function fetchEntry(input, init = {}) {
+  async function fetchEntry(input, init = {}, context = {}) {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : typeof input?.url === 'string' ? input.url : ''
-    if (/\/models(?:\?|$)/.test(url)) return modelsResponse()
+    if (/\/models(?:\?|$)/.test(url)) return modelsResponse(context.models)
     if (!/\/chat\/completions(?:\?|$)/.test(url)) return errorResponse(404, `未知路径：${url || '(空)'}`, 'not_found')
 
     const isRequest = typeof Request !== 'undefined' && input instanceof Request
@@ -529,7 +537,7 @@ export function createForwarder(userConfig = {}) {
       // 头解析失败不影响转发。
     }
     const signal = init.signal ?? (isRequest ? input.signal : undefined)
-    return chat(body, { signal, sessionHint })
+    return chat(body, { signal, sessionHint, requestAuth: context.auth, models: context.models })
   }
 
   return {
@@ -537,6 +545,10 @@ export function createForwarder(userConfig = {}) {
     stats,
     get gatewayBaseUrl() {
       return currentGatewayBaseUrl()
+    },
+    /** 某个账号地域对应的网关地址（目录拉取用）。 */
+    gatewayBaseUrlFor(authLike) {
+      return gatewayBaseUrlFor(authLike)
     },
     get models() {
       return currentModels()

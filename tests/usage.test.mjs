@@ -174,3 +174,105 @@ test('fetchQuotaUsage：非法 JSON 抛错', async () => {
     /非法 JSON/,
   )
 })
+
+test('quotaWindows：企业账号 orgResourcePackage(cap) + dedicatedResourcePackages 汇总 Total credits，resetsAt 用包自身 expiresAt', () => {
+  const pkgExpires = 1_797_523_139_000
+  const planExpires = 1_797_782_400_000
+  const out = quotaWindows({
+    userType: 'enterprise',
+    expiresAt: planExpires,
+    orgResourcePackage: { used: 1, remaining: 2999, cap: 3000, unit: 'credits', available: true },
+    dedicatedResourcePackages: [
+      {
+        id: '01a25465-test',
+        name: 'act-20261201-362',
+        total: 1000,
+        used: 0,
+        remaining: 1000,
+        unit: 'credits',
+        expiresAt: pkgExpires,
+        available: true,
+        status: 'QUOTA_DETAIL_STATUS_ACTIVE',
+        displayLabels: [
+          {
+            dimension: 'title',
+            value: 'qbot model series',
+            valueI18n: { 'zh-CN': 'Qoder Bot 专属积分', 'en-US': 'Qoder Bot Dedicated Credits' },
+          },
+        ],
+      },
+    ],
+  })
+
+  assert.equal(out.plan, 'enterprise')
+  assert.equal(out.until, new Date(planExpires).toISOString())
+  assert.equal(out.windows.length, 3)
+  const [total, shared, dedicated] = out.windows
+  assert.equal(total.name, 'Total credits')
+  assert.equal(total.amount, 1)
+  assert.equal(total.limit, 4000)
+  assert.equal(total.display, '1 / 4000 credits')
+  assert.equal(shared.name, 'Shared credits')
+  assert.equal(shared.display, '1 / 3000 credits')
+  assert.equal(shared.aside, true)
+  assert.equal(dedicated.name, 'Qoder Bot 专属积分')
+  assert.equal(dedicated.amount, 0)
+  assert.equal(dedicated.limit, 1000)
+  assert.equal(dedicated.display, '0 / 1000 credits')
+  assert.equal(dedicated.aside, true)
+  assert.equal(dedicated.resetsAt, new Date(pkgExpires).toISOString(), '专属包 resetsAt 用包自己的 expiresAt，不用外层套餐 expiresAt')
+})
+
+test('quotaWindows：dedicatedResourcePackages 跳过 available:false 与非 ACTIVE 状态，缺失 status 按可用处理', () => {
+  const out = quotaWindows({
+    userType: 'enterprise',
+    dedicated_resource_packages: [
+      { name: 'disabled-pkg', total: 500, used: 0, available: false, status: 'QUOTA_DETAIL_STATUS_ACTIVE' },
+      { name: 'expired-pkg', total: 500, used: 0, available: true, status: 'QUOTA_DETAIL_STATUS_EXPIRED' },
+      {
+        name: 'en-fallback',
+        cap: 200,
+        remaining: 150,
+        display_labels: [{ dimension: 'title', value_i18n: { 'en-US': 'English Title' } }],
+      },
+      { name: 'name-fallback', total: 100, used: 10 },
+      { total: 50, used: 5 },
+    ],
+  })
+
+  // 3 个有效包 + 1 个 Total credits
+  assert.equal(out.windows.length, 4)
+  assert.equal(out.windows[0].name, 'Total credits')
+  assert.equal(out.windows[0].amount, 65)
+  assert.equal(out.windows[0].limit, 350)
+  assert.equal(out.windows[1].name, 'English Title')
+  assert.equal(out.windows[1].display, '50 / 200 credits')
+  assert.equal(out.windows[2].name, 'name-fallback')
+  assert.equal(out.windows[3].name, 'Credits')
+})
+
+test('fetchQuotaUsage：PAT 冷启动先 getAccessToken 探测地域，再决定 openapi 主机与头', async () => {
+  const calls = []
+  const patLikeAuth = {
+    region: null,
+    get account() {
+      return { region: this.region ?? undefined }
+    },
+    async getAccessToken() {
+      this.region = 'global'
+      return 'job-tok-global'
+    },
+  }
+  const out = await fetchQuotaUsage({
+    auth: patLikeAuth,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      return new Response(JSON.stringify(payload()), { status: 200 })
+    },
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://openapi.qoder.sh/api/v2/quota/usage')
+  assert.equal(calls[0].init.headers['X-Qoder-Region'], '2')
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer job-tok-global')
+  assert.equal(out.plan, 'personal_professional_trial')
+})
