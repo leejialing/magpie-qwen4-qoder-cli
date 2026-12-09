@@ -176,6 +176,16 @@ Qoder 的 HTTP 网关（`/api/v1/responses`）仅开放 `qcode` 分类的 3 个�
 
 PAT 账号无需在服务器上做 `qodercli login`：插件会把当前请求账号的 PAT 通过 `QODER_PERSONAL_ACCESS_TOKEN` 传给 ACP 子进程，ACP 与 HTTP 共用同一账号的额度与地域。只有本地 OAuth 账号（`local`）才回退到 qodercli 自己保存的登录态。若某个企业号被上游拒绝 CLI 推理（`403 {"pricingUrl":…}`），把 Magpie 的当前账号切到有 CLI 权限的 PAT 账号即可。
 
+网关启动时 Magpie 可能在“无账号上下文”的情况下预热模型目录，此时插件拿不到账号 PAT，ACP 目录会回退成 4 个静态模型。给网关进程加一个兜底 `QODER_PERSONAL_ACCESS_TOKEN` 即可（systemd 用户单元 drop-in，文件 600）；有账号上下文时仍按当前账号注入并覆盖它：
+
+```ini
+# ~/.config/systemd/user/magpie-gateway.service.d/qoder-acp.conf
+[Service]
+Environment="QODER_PERSONAL_ACCESS_TOKEN=pt-…"
+```
+
+改完 `systemctl --user daemon-reload && systemctl --user restart magpie-gateway`，再用 `magpie models hermes | grep qwen4-qoder` 确认 17 个 ACP 模型已出现。
+
 ## 工作原理
 
 ```text
