@@ -325,3 +325,27 @@ test('错误 code 字段脱敏：dt- 片段不回传客户端', async (t) => {
   const body = await response.json()
   assert.equal(body.error.code.includes('dt-abcdef123456789'), false)
 })
+
+test('gatewayBaseUrlFor：冷启动 auth 实例先读 account 纠正 region，裸对象保持直接读 region', () => {
+  const coldAuth = {
+    _region: 'cn',
+    accountReads: 0,
+    get region() {
+      return this._region
+    },
+    get account() {
+      this.accountReads += 1
+      this._region = 'global'
+      return { region: 'global' }
+    },
+    async getAccessToken() {
+      void this.account
+      return 'tok-global'
+    },
+  }
+  const forwarder = createForwarder({ auth: coldAuth, logger: { info() {}, warn() {}, error() {} } })
+  assert.equal(forwarder.gatewayBaseUrlFor(coldAuth), 'https://api2.qoder.sh/qsvr')
+  assert.equal(coldAuth.accountReads, 1)
+  assert.equal(forwarder.gatewayBaseUrlFor({ region: 'cn' }), 'https://gateway.qoder.com.cn/qsvr')
+  assert.equal(forwarder.gatewayBaseUrlFor({ region: 'global' }), 'https://api2.qoder.sh/qsvr')
+})

@@ -152,8 +152,16 @@ export function createForwarder(userConfig = {}) {
     return normalizeRegion(auth.region)
   }
   // 每个请求可能属于不同账号（不同地域），网关地址必须按该账号的 region 算。
+  // 传入 auth 实例（带 getAccessToken）时先逼一次读 account，避免冷启动沿用构造器默认的 cn。
   const gatewayBaseUrlFor = (authLike) => {
     if (fixedGateway) return fixedGateway
+    if (authLike && typeof authLike.getAccessToken === 'function') {
+      try {
+        void authLike.account
+      } catch {
+        // 没有可用凭证：沿用当前 region，让真正发请求的地方报错。
+      }
+    }
     const region = authLike && typeof authLike.region === 'string' ? authLike.region : resolvedRegion()
     return regionEndpoints(normalizeRegion(region)).gatewayBaseUrl.replace(/\/+$/, '')
   }

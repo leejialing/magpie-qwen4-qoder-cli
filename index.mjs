@@ -102,25 +102,30 @@ function accountCatalogModels(authLike) {
   return slot ? slot.models : null
 }
 
-async function refreshCatalog(authLike = null) {
+async function refreshCatalog(authLike = null, options = {}) {
   const slot = catalogSlot(authLike)
-  if (slot) {
-    if (slot.models && Date.now() - slot.at < CATALOG_TTL_MS) return slot.models
-    if (slot.promise) return slot.promise
-  } else if (catalogModels && Date.now() - catalogAt < CATALOG_TTL_MS) {
-    return catalogModels
-  } else if (catalogPromise) {
-    return catalogPromise
+  if (!options.force) {
+    if (slot) {
+      if (slot.models && Date.now() - slot.at < CATALOG_TTL_MS) return slot.models
+      if (slot.promise) return slot.promise
+    } else if (catalogModels && Date.now() - catalogAt < CATALOG_TTL_MS) {
+      return catalogModels
+    } else if (catalogPromise) {
+      return catalogPromise
+    }
   }
 
+  const targetAuth = options.auth ?? authLike ?? auth
+  const fetchImpl = options.fetchImpl
   const promise = (async () => {
     try {
-      // 先换令牌：PAT 账号的地域只有换取后才知道，而网关地址依赖地域。
-      if (authLike && typeof authLike.getAccessToken === "function") await authLike.getAccessToken()
+      // 先换/读令牌：无论默认全局 auth 还是 PAT 账号，都要先确定地域再算网关地址。
+      if (targetAuth && typeof targetAuth.getAccessToken === 'function') await targetAuth.getAccessToken()
       const models = await fetchModelCatalog({
-        auth: authLike ?? auth,
-        gatewayBaseUrl: forwarder.gatewayBaseUrlFor(authLike ?? auth),
+        auth: targetAuth,
+        gatewayBaseUrl: forwarder.gatewayBaseUrlFor(targetAuth),
         timeoutMs: CATALOG_TIMEOUT_MS,
+        ...(fetchImpl ? { fetchImpl } : {}),
       })
       if (models.length > 0) {
         if (slot) {
@@ -138,8 +143,11 @@ async function refreshCatalog(authLike = null) {
     }
     return null
   })().finally(() => {
-    if (slot) slot.promise = null
-    else catalogPromise = null
+    if (slot) {
+      if (slot.promise === promise) slot.promise = null
+    } else if (catalogPromise === promise) {
+      catalogPromise = null
+    }
   })
   if (slot) slot.promise = promise
   else catalogPromise = promise
