@@ -21,7 +21,7 @@ import { fetchModelCatalog } from './src/catalog.mjs'
 import { createForwarder } from './src/forward.mjs'
 import { fetchQuotaUsage } from './src/usage.mjs'
 import { AccountAuthRegistry } from './src/accounts.mjs'
-import { fetchAcpModels, isAcpEnabled, isHttpModel } from './src/acp.mjs'
+import { acpEnvFor, fetchAcpModels, isAcpEnabled, isHttpModel } from './src/acp.mjs'
 import { createAcpForwarder } from './src/acp-forward.mjs'
 import {
   ALIAS_MODEL,
@@ -168,6 +168,7 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
     try {
       const models = await fetchModels({
         bin: process.env.QODERCLI_BIN || undefined,
+        env: acpEnvFor(authLike, process.env),
         initTimeoutMs: envNumber('MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS', 15_000),
         requestTimeoutMs: envNumber('MAGPIE_QWEN_ACP_REQUEST_TIMEOUT_MS', 30_000),
         existingModels,
@@ -254,7 +255,7 @@ export function createRouterFetch({
       }
       return httpForwarder.chat(body, { signal, sessionHint, requestAuth: context.auth, models: context.models })
     }
-    return acp.chat(body, { signal })
+    return acp.chat(body, { signal, auth: context.auth })
   }
 }
 

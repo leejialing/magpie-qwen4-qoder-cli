@@ -1,6 +1,6 @@
 {
   "name": "magpie-qwen4-qoder-cli",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "description": "Qwen4-Max and the Qwen Code free-tier models in Magpie, forwarded directly to the Qoder gateway with Qwen Code's Qoder sign-in. Native tool calls, native token streaming (text/reasoning/tool args), real usage; no CLI process per request.",
   "type": "module",
   "main": "./index.mjs",

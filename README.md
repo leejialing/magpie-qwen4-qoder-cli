@@ -174,6 +174,8 @@ Qoder 的 HTTP 网关（`/api/v1/responses`）仅开放 `qcode` 分类的 3 个�
 
 若不需要 ACP 腿，设环境变量 `MAGPIE_QWEN_ACP=0` 即可退回纯 HTTP 模式；`QODERCLI_BIN` 可覆盖 `qodercli` 可执行路径。
 
+PAT 账号无需在服务器上做 `qodercli login`：插件会把当前请求账号的 PAT 通过 `QODER_PERSONAL_ACCESS_TOKEN` 传给 ACP 子进程，ACP 与 HTTP 共用同一账号的额度与地域。只有本地 OAuth 账号（`local`）才回退到 qodercli 自己保存的登录态。若某个企业号被上游拒绝 CLI 推理（`403 {"pricingUrl":…}`），把 Magpie 的当前账号切到有 CLI 权限的 PAT 账号即可。
+
 ## 工作原理
 
 ```text

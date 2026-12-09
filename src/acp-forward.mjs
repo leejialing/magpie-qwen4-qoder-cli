@@ -16,6 +16,7 @@ import {
   DEFAULT_ACP_INIT_TIMEOUT_MS,
   DEFAULT_ACP_PROMPT_TIMEOUT_MS,
   DEFAULT_ACP_REQUEST_TIMEOUT_MS,
+  acpEnvFor,
 } from './acp.mjs'
 import { sanitizeText } from './forward.mjs'
 import { BRIDGE_SERVER_NAME, ToolBridge, openaiToolsToMcpTools } from './mcp-bridge.mjs'
@@ -474,7 +475,7 @@ export function createAcpForwarder(userConfig = {}) {
     }
   }
 
-  async function openTurn(upstreamId, tools, signal) {
+  async function openTurn(upstreamId, tools, signal, authLike) {
     const mcpTools = openaiToolsToMcpTools(tools)
     let bridge = null
     const owner = { turn: null }
@@ -484,15 +485,18 @@ export function createAcpForwarder(userConfig = {}) {
       await bridge.start()
     }
 
+    // PAT 账号把自己的令牌交给子进程，ACP 与 HTTP 两条腿共用同一账号额度/地域。
+    const childEnv = acpEnvFor(authLike, config.env ?? process.env)
     const launchArgs = acpLaunchArgs({
       baseArgs: Array.isArray(config.args) ? config.args : ['--acp'],
       tools: mcpTools,
-      env: config.env ?? process.env,
+      env: childEnv,
     })
     const client = makeClient({
       bin: config.bin,
       args: launchArgs,
       cwd: config.cwd,
+      env: childEnv,
       initTimeoutMs: config.initTimeoutMs,
       requestTimeoutMs: config.requestTimeoutMs,
       promptTimeoutMs: config.promptTimeoutMs,
@@ -711,7 +715,7 @@ export function createAcpForwarder(userConfig = {}) {
   }
 
   /** 一次 OpenAI Chat Completions 请求 → ACP session/prompt（或续跑挂起的工具轮次）→ Response。 */
-  async function chat(body, { signal } = {}) {
+  async function chat(body, { signal, auth } = {}) {
     const requestedModel = typeof body?.model === 'string' ? body.model : ''
     const upstreamId = resolveUpstreamModel(requestedModel)
     const model = requestedModel || `${PROVIDER}/${ALIAS_MODEL}`
@@ -733,7 +737,7 @@ export function createAcpForwarder(userConfig = {}) {
     let turn
     try {
       logger.info?.(`[${PROVIDER}] ACP 转发 model=${upstreamId} stream=${Boolean(body?.stream)} tools=${tools.length}`)
-      turn = await openTurn(upstreamId, tools, signal)
+      turn = await openTurn(upstreamId, tools, signal, auth)
     } catch (error) {
       const message = sanitizeText(error?.message || String(error))
       const status = error?.code === 'acp_timeout' ? 504 : signal?.aborted ? 499 : 502

@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.1.1 — 2026-12-09
+
+- **ACP 支持 PAT 账号**：ACP 子进程按当前请求账号注入 `QODER_PERSONAL_ACCESS_TOKEN`，PAT 账号（`pt-…`）的 HTTP 与 ACP 两条腿共用同一账号额度与地域，不再依赖 `qodercli login` 设备授权；本地 OAuth 账号仍回退到 qodercli 已保存的登录。ACP 模型目录拉取同样带上账号 PAT，避免企业号无 CLI 推理权限时目录拉空。
+- 测试 +2（`tests/acp-env.test.mjs`）：PAT 注入与 baseEnv 不变性、转发器 spawn env 透传。
+
 ## 3.1.0 — 2026-12-07
 
 - **额度可见**：账号页不再是空白窗口。新增 `src/usage.mjs` 查 Qoder `/api/v2/quota/usage`，把套餐池与加量包拆成三个窗口（`Total credits` 汇总 + 各池 `aside`），显示已用/总量与重置时间；`plan` 用上游 `user_type`。查询失败只回 error 不伪造「0 额度」，超时 8s（`MAGPIE_QWEN_QUOTA_TIMEOUT_MS`）。
