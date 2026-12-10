@@ -185,6 +185,12 @@ export function resolveUpstreamModel(requested) {
   return id
 }
 
+/** 是否是自定义 provider 模型 id（如 `magpie/group/gemini`），不能当作原生 Qoder 模型传给 CLI。 */
+export function isCustomProviderModel(id) {
+  const text = String(id ?? '').trim()
+  return Boolean(text && text.includes('/'))
+}
+
 /** 在模型表里找条目；找不到返回 undefined（未知 id 原样发给上游，由上游裁决）。 */
 export function findModel(models, id) {
   return (models ?? []).find((model) => model.id === id)

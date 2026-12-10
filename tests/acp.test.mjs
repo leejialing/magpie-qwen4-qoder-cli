@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import {
+import * as acp from '../src/acp.mjs'
+const {
   ACP_DESCRIPTION_NOTE,
   AcpClient,
   HTTP_MODELS,
@@ -14,7 +15,7 @@ import {
   modelFromAcpEntry,
   modelsFromAcpCatalog,
   parseAcpModelDescription,
-} from '../src/acp.mjs'
+} = acp
 import {
   createAcpForwarder,
   mapAcpStopReason,
@@ -853,7 +854,7 @@ test('native-tools：同意图匹配、不同意图不注入、allow 开关与�
   assert.match(injected.hooks.PreToolUse[0].hooks[0].command, /mcp__client-tools__bash/)
 })
 
-test('ACP 转发器启动参数：带 bash 客户端工具时传 --settings，不带 tools 或 allow 时不传', async () => {
+test('ACP 转发器启动参数：openTurn 显式带 --model <原生 id>，与 --settings / allow 开关组合不重复不冲突', async () => {
   const spawnedArgs = []
   const spawnImpl = (_bin, args) => {
     spawnedArgs.push(args)
@@ -867,7 +868,7 @@ test('ACP 转发器启动参数：带 bash 客户端工具时传 --settings，�
 
   const fw1 = createAcpForwarder({ spawnImpl, env: {}, logger: { info() {}, warn() {}, error() {} } })
   await fw1.chat({
-    model: 'dmodel',
+    model: 'qwen4-qoder/dmodel',
     stream: false,
     tools: [{ type: 'function', function: { name: 'bash', parameters: { type: 'object', properties: { command: { type: 'string' } } } } }],
     messages: [{ role: 'user', content: 'hi' }],
@@ -887,8 +888,201 @@ test('ACP 转发器启动参数：带 bash 客户端工具时传 --settings，�
   })
 
   assert.equal(spawnedArgs.length, 3)
-  assert.equal(spawnedArgs[0][1], '--settings')
-  assert.equal(JSON.parse(spawnedArgs[0][2]).hooks.PreToolUse[0].matcher, 'Bash')
-  assert.deepEqual(spawnedArgs[1], ['--acp'])
-  assert.deepEqual(spawnedArgs[2], ['--acp'])
+  assert.equal(spawnedArgs[0][0], '--acp')
+  assert.equal(spawnedArgs[0][1], '--model')
+  assert.equal(spawnedArgs[0][2], 'dmodel')
+  assert.equal(spawnedArgs[0][3], '--settings')
+  assert.equal(JSON.parse(spawnedArgs[0][4]).hooks.PreToolUse[0].matcher, 'Bash')
+  assert.deepEqual(spawnedArgs[1], ['--acp', '--model', 'dmodel'])
+  assert.deepEqual(spawnedArgs[2], ['--acp', '--model', 'dmodel'])
+
+  // acpLaunchArgs 不重复注入 --model，且拒绝自定义 provider 模型 id。
+  assert.deepEqual(
+    acpLaunchArgs({ baseArgs: ['--acp', '--model', 'preset'], model: 'dmodel' }),
+    ['--acp', '--model', 'preset'],
+  )
+  assert.deepEqual(
+    acpLaunchArgs({ baseArgs: ['--acp', '-m', 'preset'], model: 'dmodel' }),
+    ['--acp', '-m', 'preset'],
+  )
+  assert.throws(() => acpLaunchArgs({ model: 'magpie/group/gemini' }), /自定义 provider 模型/)
+
+  // openTurn 绝不把 magpie/* 自定义模型 id 传给 CLI（直接 400 拒绝，不 spawn 子进程）。
+  const beforeCount = spawnedArgs.length
+  const customRes1 = await fw1.chat({ model: 'magpie/group/gemini', stream: false, messages: [{ role: 'user', content: 'hi' }] })
+  const customRes2 = await fw1.chat({ model: 'qwen4-qoder/magpie/group/gemini', stream: false, messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(customRes1.status, 400)
+  assert.equal(customRes2.status, 400)
+  assert.equal(spawnedArgs.length, beforeCount)
+})
+
+test('ACP 目录发现：启动带原生探测 --model，过滤自定义 provider 条目，不可用时按序降级并记录原因', async () => {
+  assert.equal(typeof acp.acpCatalogProbeModels, 'function', '应导出 acpCatalogProbeModels')
+  const defaultProbes = acp.acpCatalogProbeModels()
+  assert.deepEqual(defaultProbes, ['qmodel_latest', 'qmodel_38max', 'qfmodel'])
+  assert.deepEqual(
+    acp.acpCatalogProbeModels([{ id: 'qfmodel' }, { id: 'magpie/group/gemini' }, { id: 'qmodel_latest' }]),
+    ['qmodel_latest', 'qfmodel', 'qmodel_38max'],
+  )
+
+  // 1. 过滤 availableModels 里的 magpie/* 自定义模型，并验证首次探测带 --model qmodel_latest。
+  const firstRunArgs = []
+  const filtered = await fetchAcpModels({
+    spawnImpl: (_bin, args) => {
+      firstRunArgs.push(args)
+      const { child } = makeFakeChild((msg, io) => {
+        if (msg.method === 'initialize') io.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+        else if (msg.method === 'session/new') {
+          io.send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 's-cat-1',
+              models: {
+                availableModels: [
+                  { modelId: 'qmodel_latest', name: 'Qwen4-Max', description: 'Reasoning · Vision · 0.40x Credit' },
+                  { modelId: 'dfmodel', name: 'DeepSeek-Flash', description: 'Reasoning · 0.20x Credit' },
+                  { modelId: 'magpie/group/gemini', name: 'Gemini4家族', description: 'Reasoning · Vision' },
+                ],
+              },
+            },
+          })
+        }
+      })
+      return child
+    },
+  })
+  assert.deepEqual(firstRunArgs, [['--acp', '--model', 'qmodel_latest']])
+  assert.deepEqual(filtered.map((m) => m.id), ['qmodel_latest', 'dfmodel'])
+
+  // 2. 首选探测模型在当前账号/地域不可用时，记录原因并降级到备用原生 id。
+  const fallbackArgs = []
+  const fallbackWarns = []
+  const recovered = await fetchAcpModels({
+    logger: { warn: (msg) => fallbackWarns.push(msg) },
+    spawnImpl: (_bin, args) => {
+      fallbackArgs.push(args)
+      const modelIdx = args.indexOf('--model')
+      const chosen = modelIdx >= 0 ? args[modelIdx + 1] : null
+      const { child } = makeFakeChild((msg, io) => {
+        if (msg.method === 'initialize') io.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+        else if (msg.method === 'session/new') {
+          if (chosen === 'qmodel_latest') {
+            io.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: 500, message: 'Custom Provider access is not allowed for the current account.' },
+            })
+          } else {
+            io.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 's-cat-2',
+                models: { availableModels: [{ modelId: 'dfmodel', name: 'DeepSeek-Flash', description: '' }] },
+              },
+            })
+          }
+        }
+      })
+      return child
+    },
+  })
+  assert.deepEqual(fallbackArgs, [
+    ['--acp', '--model', 'qmodel_latest'],
+    ['--acp', '--model', 'qmodel_38max'],
+  ])
+  assert.equal(recovered.map((m) => m.id).join(','), 'dfmodel')
+  assert.equal(fallbackWarns.length, 1)
+  assert.match(fallbackWarns[0], /qmodel_latest/)
+  assert.match(fallbackWarns[0], /qmodel_38max/)
+
+  // 3. 所有候选探测模型均失败时，最终降级到不带 --model 并记录每次原因。
+  const noModelArgs = []
+  const noModelWarns = []
+  const bareOk = await fetchAcpModels({
+    probeModels: ['qmodel_latest', 'qfmodel'],
+    logger: { warn: (msg) => noModelWarns.push(msg) },
+    spawnImpl: (_bin, args) => {
+      noModelArgs.push(args)
+      const hasModel = args.includes('--model')
+      const { child } = makeFakeChild((msg, io) => {
+        if (msg.method === 'initialize') io.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+        else if (msg.method === 'session/new') {
+          if (hasModel) {
+            io.send({ jsonrpc: '2.0', id: msg.id, error: { code: 500, message: 'probe rejected' } })
+          } else {
+            io.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 's-cat-3',
+                models: { availableModels: [{ modelId: 'dmodel', name: 'DeepSeek-V4-Pro', description: '' }] },
+              },
+            })
+          }
+        }
+      })
+      return child
+    },
+  })
+  assert.deepEqual(noModelArgs, [
+    ['--acp', '--model', 'qmodel_latest'],
+    ['--acp', '--model', 'qfmodel'],
+    ['--acp'],
+  ])
+  assert.deepEqual(bareOk.map((m) => m.id), ['dmodel'])
+  assert.equal(noModelWarns.length, 2)
+  assert.match(noModelWarns[1], /不带 --model/)
+
+  // 4. refreshAcpCatalog 路径也会向子进程传递 --model <原生探测 id>。
+  const refreshArgs = []
+  const refreshResult = await _internal.refreshAcpCatalog(
+    {
+      personalToken: 'pt-demo',
+      region: 'cn',
+      async getAccessToken() {
+        return 'jt-cn'
+      },
+    },
+    {
+      force: true,
+      enabled: true,
+      baseEnv: {},
+      spawnImpl: (_bin, args) => {
+        refreshArgs.push(args)
+        const { child } = makeFakeChild((msg, io) => {
+          if (msg.method === 'initialize') io.send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+          else if (msg.method === 'session/new') {
+            io.send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                sessionId: 's-refresh',
+                models: { availableModels: [{ modelId: 'dfmodel', name: 'DeepSeek-Flash', description: '' }] },
+              },
+            })
+          }
+        })
+        return child
+      },
+      logger: { warn() {} },
+    },
+  )
+  assert.deepEqual(refreshArgs, [['--acp', '--model', 'qmodel_latest']])
+  assert.deepEqual(refreshResult?.map((m) => m.id), ['dfmodel'])
+
+  // 5. spawn / initialize 失败时直接报错，不做无效重试。
+  let failSpawns = 0
+  await assert.rejects(
+    () => fetchAcpModels({
+      spawnImpl: () => {
+        failSpawns += 1
+        throw new Error('spawn qodercli ENOENT')
+      },
+      logger: { warn() {} },
+    }),
+    /ENOENT/,
+  )
+  assert.equal(failSpawns, 1)
 })

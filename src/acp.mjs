@@ -10,7 +10,8 @@
  */
 import { spawn } from 'node:child_process'
 import os from 'node:os'
-import { BUILTIN_MODELS, resolveUpstreamModel } from './models.mjs'
+import { BUILTIN_MODELS, DEFAULT_UPSTREAM_MODEL, isCustomProviderModel, resolveUpstreamModel } from './models.mjs'
+import { acpLaunchArgs, hasModelFlag } from './native-tools.mjs'
 
 /** 走现有 HTTP Responses 腿的 3 个 qcode 模型（保留原生工具调用与逐 token 思考）。 */
 export const HTTP_MODELS = new Set(['qmodel_latest', 'qmodel_38max', 'qfmodel'])
@@ -228,7 +229,7 @@ export function parseAcpModelDescription(description) {
 export function modelFromAcpEntry(entry, options = {}) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined
   const id = typeof entry.modelId === 'string' ? entry.modelId.trim() : ''
-  if (!id || id === '__proto__' || id === 'constructor' || id === 'prototype') return undefined
+  if (!id || id === '__proto__' || id === 'constructor' || id === 'prototype' || isCustomProviderModel(id)) return undefined
 
   const httpModels = options.httpModels ?? HTTP_MODELS
   const existing = options.existingById?.get(id)
@@ -596,29 +597,99 @@ export class AcpClient {
 }
 
 /**
- * 通过短生命周期的 `qodercli --acp` 拉取完整模型列表（实测 20 个）。
+ * 计算 ACP 目录探测使用的原生模型候选列表：
+ * 1. 若调用方已有当前账号/地域的 HTTP 目录（`/api/v3/model/list?categories=qcode`），优先其中的原生模型（主模型优先）；
+ * 2. 兜底使用内置模型表（`BUILTIN_MODELS`）中跨地域（cn / global）均存在的 `HTTP_MODELS` 原生 id，避免硬编码单地域模型。
+ * @param {Array<Record<string, any>>} [existingModels]
+ * @returns {string[]}
+ */
+export function acpCatalogProbeModels(existingModels) {
+  const ids = []
+  const seen = new Set()
+  const add = (raw) => {
+    const id = typeof raw === 'string' ? raw.trim() : ''
+    if (!id || seen.has(id) || isCustomProviderModel(id)) return
+    seen.add(id)
+    ids.push(id)
+  }
+  const existingList = Array.isArray(existingModels) ? existingModels : []
+  if (existingList.some((m) => m?.id === DEFAULT_UPSTREAM_MODEL)) add(DEFAULT_UPSTREAM_MODEL)
+  for (const model of existingList) add(model?.id)
+  add(DEFAULT_UPSTREAM_MODEL)
+  for (const model of BUILTIN_MODELS) {
+    if (HTTP_MODELS.has(model.id)) add(model.id)
+  }
+  return ids
+}
+
+/**
+ * 通过短生命周期的 `qodercli --acp --model <probeModel>` 拉取完整模型列表。
+ * 显式指定原生探测模型可绕开用户 `settings.json` 中自定义 provider 默认模型在 cn 账号下的 500 报错；
+ * 若当前探测模型在该账号/地域不可用或返回空目录，会记录原因并依次降级到备用原生 id，最后重试不带 `--model`。
  * 无论成功还是失败都会回收子进程。
  *
  * @param {{
  *   bin?: string,
  *   args?: string[],
  *   cwd?: string,
+ *   env?: Record<string, string | undefined>,
  *   initTimeoutMs?: number,
  *   requestTimeoutMs?: number,
  *   existingModels?: Array<Record<string, any>>,
+ *   probeModels?: string[],
  *   spawnImpl?: typeof spawn,
  *   logger?: { debug?: Function, info?: Function, warn?: Function, error?: Function },
  *   signal?: AbortSignal,
  * }} [options]
  */
 export async function fetchAcpModels(options = {}) {
-  const client = new AcpClient(options)
-  try {
-    await client.initialize({ timeoutMs: options.initTimeoutMs, signal: options.signal })
-    const session = await client.newSession({ cwd: options.cwd, timeoutMs: options.requestTimeoutMs, signal: options.signal })
-    const available = session?.models?.availableModels
-    return modelsFromAcpCatalog(available, { existingModels: options.existingModels })
-  } finally {
-    client.close()
+  const logger = options.logger ?? console
+  const baseArgs = Array.isArray(options.args) ? [...options.args] : ['--acp']
+  const hasExplicitModel = hasModelFlag(baseArgs)
+  const rawProbes = Array.isArray(options.probeModels)
+    ? options.probeModels
+    : acpCatalogProbeModels(options.existingModels)
+  const probes = hasExplicitModel
+    ? []
+    : rawProbes
+        .map((m) => (typeof m === 'string' ? m.trim() : ''))
+        .filter((m) => m && !isCustomProviderModel(m))
+
+  const attempts = hasExplicitModel
+    ? [{ probeModel: null, args: baseArgs }]
+    : [
+        ...probes.map((probeModel) => ({
+          probeModel,
+          args: acpLaunchArgs({ baseArgs, model: probeModel }),
+        })),
+        { probeModel: null, args: baseArgs },
+      ]
+
+  for (let i = 0; i < attempts.length; i += 1) {
+    const { probeModel, args } = attempts[i]
+    const hasNext = i < attempts.length - 1
+    const client = new AcpClient({ ...options, args })
+    let initialized = false
+    try {
+      await client.initialize({ timeoutMs: options.initTimeoutMs, signal: options.signal })
+      initialized = true
+      const session = await client.newSession({ cwd: options.cwd, timeoutMs: options.requestTimeoutMs, signal: options.signal })
+      const available = session?.models?.availableModels
+      const models = modelsFromAcpCatalog(available, { existingModels: options.existingModels })
+      if (models.length > 0 || !hasNext) {
+        return models
+      }
+      const nextLabel = attempts[i + 1].probeModel ? `--model ${attempts[i + 1].probeModel}` : '不带 --model'
+      logger.warn?.(`[qwen4-qoder] ACP 目录探测（${probeModel ? `--model ${probeModel}` : '无 --model'}）返回空目录，降级重试（${nextLabel}）`)
+    } catch (error) {
+      if (!initialized || error?.code === 'acp_timeout' || options.signal?.aborted || error?.name === 'AbortError' || !hasNext) {
+        throw error
+      }
+      const nextLabel = attempts[i + 1].probeModel ? `--model ${attempts[i + 1].probeModel}` : '不带 --model'
+      logger.warn?.(`[qwen4-qoder] ACP 目录探测（${probeModel ? `--model ${probeModel}` : '无 --model'}）失败（${error?.message ?? error}），降级重试（${nextLabel}）`)
+    } finally {
+      client.close()
+    }
   }
+  return []
 }

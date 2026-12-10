@@ -12,6 +12,7 @@
  * 设置环境变量 `MAGPIE_QWEN_ACP_NATIVE_TOOLS=allow` 可关闭此遮蔽。
  */
 import { BRIDGE_MCP_PREFIX, mcpToolName } from './mcp-bridge.mjs'
+import { isCustomProviderModel } from './models.mjs'
 
 /** 允许被客户端同意图工具遮蔽的 qodercli 内置工具。 */
 export const SHADOWABLE_NATIVE_TOOLS = [
@@ -100,14 +101,32 @@ export function nativeToolSettings(shadow) {
   return JSON.stringify({ hooks: { PreToolUse: hooks } })
 }
 
+/** 检查参数列表里是否已经显式带了 `--model` 或 `-m`，避免重复注入冲突。 */
+export function hasModelFlag(args) {
+  if (!Array.isArray(args)) return false
+  return args.some((arg) => {
+    const text = String(arg ?? '').trim()
+    return text === '--model' || text === '-m' || text.startsWith('--model=') || text.startsWith('-m=')
+  })
+}
+
 /**
- * 组装 `qodercli` 启动参数：仅在本次请求带 `tools`、未设置
- * `MAGPIE_QWEN_ACP_NATIVE_TOOLS=allow` 且存在同意图匹配时注入 `--settings`。
- * @param {{ baseArgs?: string[], tools?: Array<{ name?: string }>, env?: Record<string, string | undefined> }} [options]
+ * 组装 `qodercli` 启动参数：
+ * - 传入原生 `model` 时注入 `--model <model>`（若 `baseArgs` 已有 `--model`/`-m` 则不重复）；
+ * - 拒绝 `magpie/*` 等自定义 provider 模型 id，防止 CLI 自环回本地网关；
+ * - 仅在本次请求带 `tools`、未设置 `MAGPIE_QWEN_ACP_NATIVE_TOOLS=allow` 且存在同意图匹配时注入 `--settings`。
+ * @param {{ baseArgs?: string[], model?: string, tools?: Array<{ name?: string }>, env?: Record<string, string | undefined> }} [options]
  * @returns {string[]}
  */
-export function acpLaunchArgs({ baseArgs = ['--acp'], tools = [], env = process.env } = {}) {
+export function acpLaunchArgs({ baseArgs = ['--acp'], model = '', tools = [], env = process.env } = {}) {
   const args = [...baseArgs]
+  const normalizedModel = typeof model === 'string' ? model.trim() : ''
+  if (normalizedModel) {
+    if (isCustomProviderModel(normalizedModel)) {
+      throw new Error(`拒绝把自定义 provider 模型 ${normalizedModel} 传给 qodercli --model`)
+    }
+    if (!hasModelFlag(args)) args.push('--model', normalizedModel)
+  }
   if (!Array.isArray(tools) || tools.length === 0) return args
   if (!isNativeToolShadowEnabled(env)) return args
   const settings = nativeToolSettings(nativeToolShadow(tools))

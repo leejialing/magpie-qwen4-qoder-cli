@@ -21,7 +21,7 @@ import { fetchModelCatalog } from './src/catalog.mjs'
 import { createForwarder } from './src/forward.mjs'
 import { fetchQuotaUsage } from './src/usage.mjs'
 import { AccountAuthRegistry } from './src/accounts.mjs'
-import { acpLaunchFor, fetchAcpModels, isAcpEnabled, isHttpModel } from './src/acp.mjs'
+import { acpCatalogProbeModels, acpLaunchFor, fetchAcpModels, isAcpEnabled, isHttpModel } from './src/acp.mjs'
 import { createAcpForwarder } from './src/acp-forward.mjs'
 import {
   ALIAS_MODEL,
@@ -175,6 +175,9 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
         initTimeoutMs: envNumber('MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS', 15_000),
         requestTimeoutMs: envNumber('MAGPIE_QWEN_ACP_REQUEST_TIMEOUT_MS', 30_000),
         existingModels,
+        probeModels: options.probeModels ?? acpCatalogProbeModels(existingModels),
+        logger,
+        ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
       })
       if (models.length > 0) {
         acpCatalogModels = models

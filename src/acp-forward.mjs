@@ -21,7 +21,7 @@ import {
 import { sanitizeText } from './forward.mjs'
 import { BRIDGE_SERVER_NAME, ToolBridge, openaiToolsToMcpTools } from './mcp-bridge.mjs'
 import { acpLaunchArgs } from './native-tools.mjs'
-import { ALIAS_MODEL, PROVIDER, newCallId, resolveUpstreamModel } from './models.mjs'
+import { ALIAS_MODEL, PROVIDER, isCustomProviderModel, newCallId, resolveUpstreamModel } from './models.mjs'
 import { contentText } from './translate.mjs'
 
 /** 同时挂起的客户端工具调用上限。 */
@@ -476,6 +476,12 @@ export function createAcpForwarder(userConfig = {}) {
   }
 
   async function openTurn(upstreamId, tools, signal, authLike) {
+    if (!upstreamId || isCustomProviderModel(upstreamId)) {
+      throw Object.assign(
+        new Error(`不支持通过 qodercli ACP 调用自定义 provider 模型：${upstreamId || '(empty)'}`),
+        { status: 400, code: 'invalid_model' },
+      )
+    }
     const mcpTools = openaiToolsToMcpTools(tools)
     // PAT 账号把自己的令牌与地域对应二进制交给子进程，ACP 与 HTTP 两条腿共用同一账号额度/地域。
     const launch = await acpLaunchFor(authLike, config.env ?? process.env)
@@ -491,6 +497,7 @@ export function createAcpForwarder(userConfig = {}) {
 
     const launchArgs = acpLaunchArgs({
       baseArgs: Array.isArray(config.args) ? config.args : ['--acp'],
+      model: upstreamId,
       tools: mcpTools,
       env: childEnv,
     })
@@ -742,7 +749,9 @@ export function createAcpForwarder(userConfig = {}) {
       turn = await openTurn(upstreamId, tools, signal, auth)
     } catch (error) {
       const message = sanitizeText(error?.message || String(error))
-      const status = error?.code === 'acp_timeout' ? 504 : signal?.aborted ? 499 : 502
+      const status = Number.isInteger(error?.status)
+        ? error.status
+        : error?.code === 'acp_timeout' ? 504 : signal?.aborted ? 499 : 502
       logger.error?.(`[${PROVIDER}] ACP 会话初始化失败：${message}`)
       return errorResponse(status, `Qoder ACP 失败：${message}`, error?.code || 'acp_init_failed')
     }
