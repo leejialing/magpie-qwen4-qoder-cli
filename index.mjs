@@ -15,9 +15,14 @@
 // Provider id: qwen4-qoder。旧模型 id qwen4-max 保留为别名（→ qmodel_latest）。
 // 工具与文件仍由 Magpie/外层 Agent（如 DSH）执行，插件只做协议/鉴权适配。
 
+import { Buffer } from 'node:buffer'
 import { QoderAuth } from './src/qoder-auth.mjs'
 import { fetchModelCatalog } from './src/catalog.mjs'
 import { createForwarder } from './src/forward.mjs'
+import { fetchQuotaUsage } from './src/usage.mjs'
+import { AccountAuthRegistry } from './src/accounts.mjs'
+import { acpEnvFor, fetchAcpModels, isAcpEnabled, isHttpModel } from './src/acp.mjs'
+import { createAcpForwarder } from './src/acp-forward.mjs'
 import {
   ALIAS_MODEL,
   DUMMY_BASE,
@@ -56,26 +61,81 @@ const forwarder = createForwarder({
   debug: ['1', 'true'].includes(String(process.env.MAGPIE_QWEN_DEBUG ?? '').trim().toLowerCase()),
 })
 
+const acpForwarder = createAcpForwarder({
+  bin: process.env.QODERCLI_BIN || undefined,
+  initTimeoutMs: envNumber('MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS', 15_000),
+  requestTimeoutMs: envNumber('MAGPIE_QWEN_ACP_REQUEST_TIMEOUT_MS', 30_000),
+  promptTimeoutMs: envNumber('MAGPIE_QWEN_ACP_PROMPT_TIMEOUT_MS', 300_000),
+  keepaliveMs: envNumber('MAGPIE_QWEN_KEEPALIVE_MS', 15_000),
+  debug: ['1', 'true'].includes(String(process.env.MAGPIE_QWEN_DEBUG ?? '').trim().toLowerCase()),
+})
+
 /** 目录缓存与 single-flight 刷新；TTL 内直接复用，避免每次列模型都打网关。 */
+/** 每个 Magpie 账号（type=api，key 为 Qoder PAT）各自的 jobToken 与地域。 */
+const accountAuths = new AccountAuthRegistry({
+  timeoutMs: envNumber('MAGPIE_QWEN_PAT_TIMEOUT_MS', 15_000),
+})
+
 const CATALOG_TTL_MS = 5 * 60 * 1000
 let catalogModels = null
 let catalogAt = 0
 let catalogPromise = null
+/** 每个账号（令牌指纹）自己的模型目录缓存。 */
+const accountCatalogs = new Map()
+let acpCatalogModels = null
+let acpCatalogAt = 0
+let acpCatalogPromise = null
 
-async function refreshCatalog() {
-  if (catalogModels && Date.now() - catalogAt < CATALOG_TTL_MS) return catalogModels
-  if (catalogPromise) return catalogPromise
-  catalogPromise = (async () => {
+function catalogSlot(authLike) {
+  if (!authLike || typeof authLike.cacheKey !== 'string') return null
+  let slot = accountCatalogs.get(authLike.cacheKey)
+  if (!slot) {
+    slot = { models: null, at: 0, promise: null }
+    accountCatalogs.set(authLike.cacheKey, slot)
+  }
+  return slot
+}
+
+/** 某个账号已经拉到的目录（可能还没拉过）。 */
+function accountCatalogModels(authLike) {
+  const slot = catalogSlot(authLike)
+  return slot ? slot.models : null
+}
+
+async function refreshCatalog(authLike = null, options = {}) {
+  const slot = catalogSlot(authLike)
+  if (!options.force) {
+    if (slot) {
+      if (slot.models && Date.now() - slot.at < CATALOG_TTL_MS) return slot.models
+      if (slot.promise) return slot.promise
+    } else if (catalogModels && Date.now() - catalogAt < CATALOG_TTL_MS) {
+      return catalogModels
+    } else if (catalogPromise) {
+      return catalogPromise
+    }
+  }
+
+  const targetAuth = options.auth ?? authLike ?? auth
+  const fetchImpl = options.fetchImpl
+  const promise = (async () => {
     try {
+      // 先换/读令牌：无论默认全局 auth 还是 PAT 账号，都要先确定地域再算网关地址。
+      if (targetAuth && typeof targetAuth.getAccessToken === 'function') await targetAuth.getAccessToken()
       const models = await fetchModelCatalog({
-        auth,
-        gatewayBaseUrl: forwarder.gatewayBaseUrl,
+        auth: targetAuth,
+        gatewayBaseUrl: forwarder.gatewayBaseUrlFor(targetAuth),
         timeoutMs: CATALOG_TIMEOUT_MS,
+        ...(fetchImpl ? { fetchImpl } : {}),
       })
       if (models.length > 0) {
-        catalogModels = models
-        catalogAt = Date.now()
-        forwarder.setModels(models)
+        if (slot) {
+          slot.models = models
+          slot.at = Date.now()
+        } else {
+          catalogModels = models
+          catalogAt = Date.now()
+          forwarder.setModels(models)
+        }
         return models
       }
     } catch (error) {
@@ -83,15 +143,128 @@ async function refreshCatalog() {
     }
     return null
   })().finally(() => {
-    catalogPromise = null
+    if (slot) {
+      if (slot.promise === promise) slot.promise = null
+    } else if (catalogPromise === promise) {
+      catalogPromise = null
+    }
   })
-  return catalogPromise
+  if (slot) slot.promise = promise
+  else catalogPromise = promise
+  return promise
 }
+
+async function refreshAcpCatalog(authLike = null, options = {}) {
+  const enabled = options.enabled ?? isAcpEnabled()
+  if (!enabled) return null
+  if (!options.force && acpCatalogModels && Date.now() - acpCatalogAt < CATALOG_TTL_MS) {
+    return acpCatalogModels
+  }
+  if (acpCatalogPromise && !options.force) return acpCatalogPromise
+  const existingModels = accountCatalogModels(authLike) ?? catalogModels ?? undefined
+  const fetchModels = options.fetchAcpModelsImpl ?? fetchAcpModels
+  const logger = options.logger ?? console
+  const promise = (async () => {
+    try {
+      const models = await fetchModels({
+        bin: process.env.QODERCLI_BIN || undefined,
+        env: acpEnvFor(authLike, process.env),
+        initTimeoutMs: envNumber('MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS', 15_000),
+        requestTimeoutMs: envNumber('MAGPIE_QWEN_ACP_REQUEST_TIMEOUT_MS', 30_000),
+        existingModels,
+      })
+      if (models.length > 0) {
+        acpCatalogModels = models
+        acpCatalogAt = Date.now()
+        return models
+      }
+      logger.warn?.(`[${PROVIDER}] ACP 返回的模型目录为空，回退到现有模型目录`)
+    } catch (error) {
+      logger.warn?.(`[${PROVIDER}] ACP 模型目录拉取失败（${error?.message ?? error}），回退到现有模型目录`)
+    }
+    return null
+  })().finally(() => {
+    if (acpCatalogPromise === promise) acpCatalogPromise = null
+  })
+  acpCatalogPromise = promise
+  return promise
+}
+
+/** 解析请求体并按模型决定走 HTTP 腿还是 ACP 腿（可注入依赖便于单测）。 */
+export function createRouterFetch({
+  httpForwarder = forwarder,
+  acp = acpForwarder,
+  acpEnabled = () => isAcpEnabled(),
+  getAcpModels = () => acpCatalogModels,
+} = {}) {
+  return async function routerFetch(input, init = {}, context = {}) {
+    if (!acpEnabled()) return httpForwarder.fetch(input, init, context)
+
+    const url = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.href
+        : typeof input?.url === 'string'
+          ? input.url
+          : ''
+    if (/\/models(?:\?|$)/.test(url)) {
+      return httpForwarder.fetch(input, init, { ...context, models: getAcpModels() ?? context.models })
+    }
+    if (!/\/chat\/completions(?:\?|$)/.test(url)) {
+      return httpForwarder.fetch(input, init, context)
+    }
+
+    const isRequest = typeof Request !== 'undefined' && input instanceof Request
+    let raw = init.body
+    if (raw == null && isRequest) raw = await input.text()
+    if (raw instanceof Uint8Array || raw instanceof ArrayBuffer) {
+      raw = new TextDecoder().decode(raw)
+    } else if (raw && typeof raw === 'object' && typeof raw.getReader === 'function') {
+      const reader = raw.getReader()
+      const chunks = []
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        chunks.push(Buffer.from(value))
+      }
+      raw = Buffer.concat(chunks).toString('utf8')
+    }
+    let body = {}
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        body = JSON.parse(raw)
+      } catch {
+        return new Response(JSON.stringify({ error: { message: '请求体不是合法 JSON', type: 'qoder_error', code: 'invalid_json' } }), {
+          status: 400,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        })
+      }
+    } else if (raw && typeof raw === 'object') {
+      body = raw
+    }
+
+    const signal = init.signal ?? (isRequest ? input.signal : undefined)
+    if (isHttpModel(body?.model)) {
+      let sessionHint = ''
+      try {
+        const headers = new Headers(isRequest ? input.headers : undefined)
+        new Headers(init.headers ?? {}).forEach((value, key) => headers.set(key, value))
+        sessionHint = headers.get(SESSION_HEADER) ?? ''
+      } catch {
+        // 头解析失败不影响转发。
+      }
+      return httpForwarder.chat(body, { signal, sessionHint, requestAuth: context.auth, models: context.models })
+    }
+    return acp.chat(body, { signal, auth: context.auth })
+  }
+}
+
+const routeFetch = createRouterFetch()
 
 /** Magpie 1.x 插件入口（default.server）。 */
 export async function QwenCodeDirectPlugin() {
   // 启动时后台拉一次目录，让首批请求就能用上真实的思考档位/上下文上限。
-  refreshCatalog().catch(() => {})
+  refreshCatalog(null).catch(() => {})
   return {
     // magpie 把会话 id（DSH 的 x-deepseek-harness-session-id 等）在这里告知；
     // 放进内部头传给 loader 的 fetch，用于稳定的上游 X-Session-Id（前缀缓存）。
@@ -127,11 +300,16 @@ export async function QwenCodeDirectPlugin() {
       async loader(getAuth) {
         const account = await getAuth()
         if (!account || account.type !== 'api') return {}
+        // PAT 账号用自己的 jobToken 与地域；本地登录账号回退到全局 QoderAuth。
+        const accountAuth = accountAuths.for(account)
         return {
           baseURL: DUMMY_BASE,
           apiKey: account.key || 'local',
           headers: {},
-          fetch: (input, init) => forwarder.fetch(input, init),
+          fetch: (input, init) => routeFetch(input, init, {
+            auth: accountAuth ?? undefined,
+            models: accountCatalogModels(accountAuth) ?? undefined,
+          }),
         }
       },
       async usage(getAuth) {
@@ -139,27 +317,58 @@ export async function QwenCodeDirectPlugin() {
         if (!account || account.type !== 'api') {
           return { error: 'Add an account with any value (for example: local)', signIn: 'kept' }
         }
-        const status = auth.status()
-        return {
-          plan: 'Qwen Code limited-free (direct)',
-          user: status.userName || status.userId || 'local Qwen Code',
-          // 健康账号不带 error，避免 Magpie 账号页常驻报错；余额提示见 README。
-          ...(status.hasAccount ? {} : { error: status.error }),
-          windows: [],
-          resets: [],
+        // 额度按账号查：PAT 换自己的 jobToken，按自己的地域打 /api/v2/quota/usage。
+        const accountAuth = accountAuths.for(account) ?? auth
+        // PAT 账号要先换令牌才知道地域：账号页标签与额度主机都依赖它。
+        try {
+          await accountAuth.getAccessToken()
+        } catch {
+          // 换取失败交给下面的额度查询报错，这里只负责让地域尽快就绪。
+        }
+        const status = accountAuth.status()
+        const base = {
+          user: status.userName || status.userId || (status.region ? `Qoder ${status.region}` : 'local Qwen Code'),
+          signIn: 'kept',
+        }
+        // 没有凭证时不查额度：直接把原因告诉 Magpie。
+        if (!status.hasAccount) {
+          return { ...base, plan: 'Qwen Code limited-free (direct)', error: status.error, windows: [], resets: [] }
+        }
+        // 额度来自 Qoder 的 /api/v2/quota/usage（Qwen Code 免费额度也走这个池）。
+        // 查询失败不冒充“没有额度”：带 error 让人能看见原因，窗口留空。
+        try {
+          const quota = await fetchQuotaUsage({
+            auth: accountAuth,
+            timeoutMs: envNumber('MAGPIE_QWEN_QUOTA_TIMEOUT_MS', 8_000),
+          })
+          return { ...base, plan: quota.plan ?? 'Qwen Code limited-free (direct)', ...quota }
+        } catch (error) {
+          return {
+            ...base,
+            plan: 'Qwen Code limited-free (direct)',
+            error: `额度查询失败：${error?.message ?? error}`,
+            windows: [],
+            resets: [],
+          }
         }
       },
     },
-
     provider: {
       id: PROVIDER,
       async models(provider, { auth: account } = {}) {
         const fallback = provider?.models ?? staticMagpieModels()
+        const accountAuth = account && account.type === 'api' ? accountAuths.for(account) : null
+        if (isAcpEnabled()) {
+          const acpModels = await refreshAcpCatalog(accountAuth)
+          if (acpModels && acpModels.length > 0) {
+            return magpieModelsFromCatalog(acpModels) ?? fallback
+          }
+        }
         try {
-          const models = await refreshCatalog()
-          return magpieModelsFromCatalog(models ?? catalogModels) ?? fallback
+          const models = await refreshCatalog(accountAuth)
+          return magpieModelsFromCatalog(models ?? accountCatalogModels(accountAuth) ?? catalogModels) ?? fallback
         } catch {
-          return magpieModelsFromCatalog(catalogModels) ?? fallback
+          return magpieModelsFromCatalog(accountCatalogModels(accountAuth) ?? catalogModels) ?? fallback
         }
       },
     },
@@ -174,12 +383,19 @@ export const _internal = {
   ALIAS_MODEL,
   auth,
   forwarder,
+  acpForwarder,
+  accountAuths,
   refreshCatalog,
+  refreshAcpCatalog,
+  createRouterFetch,
   get catalogModels() {
     return catalogModels
   },
   get catalogAt() {
     return catalogAt
+  },
+  get acpCatalogModels() {
+    return acpCatalogModels
   },
   MAX_CONCURRENCY,
 }

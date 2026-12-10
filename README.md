@@ -136,6 +136,7 @@ magpie accounts | grep qwen4    # 应看到已登录标记
 - **图片输入** —— `image_url` / `input_image` 内容块，data URL 直接内联，http(s) URL 自动下载转 data URL；最多 4 张、单张 20 MB。
 - **真实 usage** —— 上游 input/output/total tokens，含缓存命中与思考 token 明细。
 - **实时模型目录** —— 登录后拉取 qcode 目录，上下文上限、视觉能力、思考档位、免费标记都以目录为准；拉取失败退回内置表。
+- **额度可见** —— Magpie 账号页直接显示 Qoder 的 credits 余额（套餐池 / 加量包分开列），不用再开终端敲 `/usage`。
 - **凭证自动维护** —— 过期前 5 分钟刷新；上游 401 强制刷新重试一次；single-flight 防并发重复刷新；原子写回 + 冲突检测，不会覆盖 qwen CLI 刚轮换的凭证。
 - **安全卫生** —— 错误消息脱敏（dt-/drt-/Bearer/sk- 片段不回传，含错误 code 字段与目录拉取日志）；上游错误体限长截断；不记录 prompt；图片外链仅允许公网 http(s)（回环/内网/云元数据地址与解析到内网的域名一律拒绝，重定向逐跳校验，响应必须是 image/*）；付费模型默认拒绝（402），需显式开启自动确认。
 
@@ -159,6 +160,31 @@ magpie accounts | grep qwen4    # 应看到已登录标记
 | Qwen3.8-Flash | `qfmodel` | 180,000 | **免费额度模型**，日常首选 |
 
 实际列表以登录后拉取的目录为准；输出上限默认 128K。
+
+## 双通道：HTTP 直接转发 vs ACP 通道
+
+Qoder 的 HTTP 网关（`/api/v1/responses`）仅开放 `qcode` 分类的 3 个模型；其余 17 个模型由插件通过本地 `qodercli --acp`（JSON-RPC over stdio）提供。两条腿按请求的模型自动分流，**两条腿均支持客户端工具调用**：
+
+| 能力 | HTTP 腿（`qmodel_latest` / `qmodel_38max` / `qfmodel`，含 `qwen4-max` 别名） | ACP 腿（其余 17 个模型，如 `dmodel` / `smodel` / `cmodel` 等） |
+|---|---|---|
+| 协议路径 | 直连 `{gateway}/api/v1/responses` | 本地子进程 `qodercli --acp` + 每会话本地 MCP 桥接（`client-tools`，`127.0.0.1` 随机端口 + 随机 token 路径） |
+| 工具调用 | 原生 Responses function tools → OpenAI `tool_calls` | 请求的 `tools` 暴露为本地 `client-tools` MCP server（`mcpServers`），同意图内置工具经 `--settings` `PreToolUse` hook 遮蔽引导改用 `mcp__client-tools__*`，`tools/call` 挂起并映射为 OpenAI `tool_calls`，客户端回填 `role: tool` 后在同一会话内继续 |
+| 思考流 | **原生逐 token `reasoning_content` + 思考强度钳制** | 仅透传 ACP 实际下发的思考块（无强度钳制） |
+| 失败兜底 | 退回内置模型表 | `qodercli` 未安装或 `initialize` 超时时打印告警并回退现有 HTTP 目录，不影响插件启动 |
+
+若不需要 ACP 腿，设环境变量 `MAGPIE_QWEN_ACP=0` 即可退回纯 HTTP 模式；`QODERCLI_BIN` 可覆盖 `qodercli` 可执行路径。
+
+PAT 账号无需在服务器上做 `qodercli login`：插件会把当前请求账号的 PAT 通过 `QODER_PERSONAL_ACCESS_TOKEN` 传给 ACP 子进程，ACP 与 HTTP 共用同一账号的额度与地域。只有本地 OAuth 账号（`local`）才回退到 qodercli 自己保存的登录态。若某个企业号被上游拒绝 CLI 推理（`403 {"pricingUrl":…}`），把 Magpie 的当前账号切到有 CLI 权限的 PAT 账号即可。
+
+网关启动时 Magpie 可能在“无账号上下文”的情况下预热模型目录，此时插件拿不到账号 PAT，ACP 目录会回退成 4 个静态模型。给网关进程加一个兜底 `QODER_PERSONAL_ACCESS_TOKEN` 即可（systemd 用户单元 drop-in，文件 600）；有账号上下文时仍按当前账号注入并覆盖它：
+
+```ini
+# ~/.config/systemd/user/magpie-gateway.service.d/qoder-acp.conf
+[Service]
+Environment="QODER_PERSONAL_ACCESS_TOKEN=pt-…"
+```
+
+改完 `systemctl --user daemon-reload && systemctl --user restart magpie-gateway`，再用 `magpie models hermes | grep qwen4-qoder` 确认 17 个 ACP 模型已出现。
 
 ## 工作原理
 
@@ -191,7 +217,13 @@ Magpie / 外层 Agent（DSH 等）
 | `MAGPIE_QWEN_UPSTREAM_IDLE_MS` | `600000` | 上游流空闲超时（低于常见客户端 600s idle 限制时请调小） |
 | `MAGPIE_QWEN_AUTO_CONFIRM_PAID` | 关 | 设为 `1` 时自动确认付费模型（**会扣付费额度，慎用**） |
 | `MAGPIE_QWEN_CATALOG_TIMEOUT_MS` | `5000` | 模型目录拉取超时 |
+| `MAGPIE_QWEN_QUOTA_TIMEOUT_MS` | `8000` | 额度查询超时（Magpie 账号页刷新时调用） |
 | `MAGPIE_QWEN_DEBUG` | 关 | 设为 `1` 时把思考档位元数据写到临时日志（不记 prompt） |
+| `MAGPIE_QWEN_ACP` | `1`（开启） | 设为 `0` 时关闭 ACP 腿，仅使用 HTTP 直接转发与 qcode 目录 |
+| `QODERCLI_BIN` | `qodercli` | ACP 通道使用的 `qodercli` 可执行文件路径 |
+| `MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS` | `15000` | ACP `initialize` 握手超时 |
+| `MAGPIE_QWEN_ACP_PROMPT_TIMEOUT_MS` | `300000` | ACP 单次 `session/prompt` 超时 |
+| `MAGPIE_QWEN_ACP_NATIVE_TOOLS` | 未设置（开启遮蔽） | 设为 `allow` 时关闭 ACP 通道的 `--settings` native 工具遮蔽 |
 
 0.x 的 `QWEN_CODE_BIN`、`MAGPIE_QWEN_CLI_TIMEOUT_MS` 已移除（不再有 CLI 进程）。
 
@@ -200,6 +232,7 @@ Magpie / 外层 Agent（DSH 等）
 - **401 / 提示重新登录** —— Qwen Code 登录失效。运行 `qwen` → `/auth` 重新登录；插件会自动刷新写回，一般无需重启 Magpie。
 - **402 model_paid_confirm_required** —— 该模型消耗付费额度，插件默认拒绝。换 `qfmodel`，或确认愿意付费后设 `MAGPIE_QWEN_AUTO_CONFIRM_PAID=1`。
 - **模型列表只有内置几个 / 拉目录失败** —— 多为凭证过期或网络问题；先看 `qwen` 能否正常对话，再看日志里的目录告警。
+- **额度显示查询失败** —— 账号页的 error 会写明原因（HTTP 状态或凭证错误）；手动核对：`curl -H "Authorization: Bearer $(jq -r '.accounts[0].access_token' ~/.qwen/qoder_oauth_creds.json)" https://openapi.qoder.sh/api/v2/quota/usage`（国际区再加 `-H 'X-Qoder-Region: 2'`）。
 - **模型回话但不动手（不调工具）** —— 确认外层 Agent 真的把 `tools` 传进来了；本插件原生转发工具，不再做 prompt 注入。
 - **思考档位不生效** —— 模型不支持的档位会被就近钳制（如 Qwen4-Max 的 medium→high），看 `MAGPIE_QWEN_DEBUG=1` 的档位日志。
 - **图片报错** —— 仅支持 data: 与 http(s): 来源，最多 4 张、单张 20 MB；模型需支持视觉（目录 `is_vl`）。
@@ -208,7 +241,7 @@ Magpie / 外层 Agent（DSH 等）
 ## 限制
 
 - **非官方**：不是阿里/Qwen 官方插件；走的是 Qwen Code 客户端同款网关接口，接口变更可能随时需要跟进。
-- **额度在 Qwen Code 侧**：精确余额请在 Qwen Code 终端里 `/usage` 查看；免费额度是限时活动，以官方为准。
+- **额度是 Qoder Credits**：账号页显示的是 Qoder 的 `/api/v2/quota/usage` 余额（套餐池 + 加量包），免费体验额度仍以 Qwen Code 终端 `/usage` 为准。
 - **思考历史不回传**：上游 Responses 协议需要加密 reasoning 项才能跨轮 replay，本插件不保存也不伪造，历史轮次的思考内容会被丢弃（正文与工具调用完整保留）；assistant 历史里的图片块同样不转发。
 - **文件由外层 Agent 写**：插件只返回 `tool_calls`，DSH/Magpie 执行 `write`/`edit`；插件本身不直接改磁盘文件（凭证写回除外）。
 - **音视频/PDF 输入暂不支持**。

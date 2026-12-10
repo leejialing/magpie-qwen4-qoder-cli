@@ -118,6 +118,7 @@ export function magpieModel(model) {
   return {
     id: model.id,
     name: model.name,
+    ...(model.description ? { description: model.description } : {}),
     api: { id: model.id, url: DUMMY_BASE, npm: '@ai-sdk/openai-compatible' },
     status: 'active',
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
