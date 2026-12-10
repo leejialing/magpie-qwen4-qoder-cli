@@ -16,7 +16,7 @@ import {
   DEFAULT_ACP_INIT_TIMEOUT_MS,
   DEFAULT_ACP_PROMPT_TIMEOUT_MS,
   DEFAULT_ACP_REQUEST_TIMEOUT_MS,
-  acpEnvFor,
+  acpLaunchFor,
 } from './acp.mjs'
 import { sanitizeText } from './forward.mjs'
 import { BRIDGE_SERVER_NAME, ToolBridge, openaiToolsToMcpTools } from './mcp-bridge.mjs'
@@ -477,6 +477,10 @@ export function createAcpForwarder(userConfig = {}) {
 
   async function openTurn(upstreamId, tools, signal, authLike) {
     const mcpTools = openaiToolsToMcpTools(tools)
+    // PAT 账号把自己的令牌与地域对应二进制交给子进程，ACP 与 HTTP 两条腿共用同一账号额度/地域。
+    const launch = await acpLaunchFor(authLike, config.env ?? process.env)
+    const childBin = config.bin || launch.bin
+    const childEnv = launch.env
     let bridge = null
     const owner = { turn: null }
     if (mcpTools.length > 0) {
@@ -485,15 +489,13 @@ export function createAcpForwarder(userConfig = {}) {
       await bridge.start()
     }
 
-    // PAT 账号把自己的令牌交给子进程，ACP 与 HTTP 两条腿共用同一账号额度/地域。
-    const childEnv = acpEnvFor(authLike, config.env ?? process.env)
     const launchArgs = acpLaunchArgs({
       baseArgs: Array.isArray(config.args) ? config.args : ['--acp'],
       tools: mcpTools,
       env: childEnv,
     })
     const client = makeClient({
-      bin: config.bin,
+      bin: childBin,
       args: launchArgs,
       cwd: config.cwd,
       env: childEnv,

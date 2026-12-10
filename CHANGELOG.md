@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **ACP 按地域选择 CLI 二进制**：新增 `acpLaunchFor`（`src/acp.mjs`），在拉取 ACP 目录与发起对话前复用 `QoderPatAuth.getAccessToken()` 解析账号地域——`cn` 地域 PAT 自动选用 `qoderclicn`（可通过 `QODERCLI_CN_BIN` 覆盖，显式 `QODERCLI_BIN` 优先），国际区与本地 OAuth 账号继续使用 `qodercli`，修复 cn 企业号走 `qodercli` 触发 `identity.job.exchange failed: HTTP 400` 的问题。
+
 ## 3.1.1 — 2026-12-09
 
 - **ACP 支持 PAT 账号**：ACP 子进程按当前请求账号注入 `QODER_PERSONAL_ACCESS_TOKEN`，PAT 账号（`pt-…`）的 HTTP 与 ACP 两条腿共用同一账号额度与地域，不再依赖 `qodercli login` 设备授权；本地 OAuth 账号仍回退到 qodercli 已保存的登录。ACP 模型目录拉取同样带上账号 PAT，避免企业号无 CLI 推理权限时目录拉空。

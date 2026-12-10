@@ -172,7 +172,7 @@ Qoder 的 HTTP 网关（`/api/v1/responses`）仅开放 `qcode` 分类的 3 个�
 | 思考流 | **原生逐 token `reasoning_content` + 思考强度钳制** | 仅透传 ACP 实际下发的思考块（无强度钳制） |
 | 失败兜底 | 退回内置模型表 | `qodercli` 未安装或 `initialize` 超时时打印告警并回退现有 HTTP 目录，不影响插件启动 |
 
-若不需要 ACP 腿，设环境变量 `MAGPIE_QWEN_ACP=0` 即可退回纯 HTTP 模式；`QODERCLI_BIN` 可覆盖 `qodercli` 可执行路径。
+若不需要 ACP 腿，设环境变量 `MAGPIE_QWEN_ACP=0` 即可退回纯 HTTP 模式。中国区（`cn`）PAT 账号会自动改用 `qoderclicn`（可用 `QODERCLI_CN_BIN` 覆盖），国际区 PAT 与本地 OAuth 账号仍用 `qodercli`；`QODERCLI_BIN` 会统一覆盖所有地域的可执行路径。
 
 PAT 账号无需在服务器上做 `qodercli login`：插件会把当前请求账号的 PAT 通过 `QODER_PERSONAL_ACCESS_TOKEN` 传给 ACP 子进程，ACP 与 HTTP 共用同一账号的额度与地域。只有本地 OAuth 账号（`local`）才回退到 qodercli 自己保存的登录态。若某个企业号被上游拒绝 CLI 推理（`403 {"pricingUrl":…}`），把 Magpie 的当前账号切到有 CLI 权限的 PAT 账号即可。
 
@@ -220,7 +220,8 @@ Magpie / 外层 Agent（DSH 等）
 | `MAGPIE_QWEN_QUOTA_TIMEOUT_MS` | `8000` | 额度查询超时（Magpie 账号页刷新时调用） |
 | `MAGPIE_QWEN_DEBUG` | 关 | 设为 `1` 时把思考档位元数据写到临时日志（不记 prompt） |
 | `MAGPIE_QWEN_ACP` | `1`（开启） | 设为 `0` 时关闭 ACP 腿，仅使用 HTTP 直接转发与 qcode 目录 |
-| `QODERCLI_BIN` | `qodercli` | ACP 通道使用的 `qodercli` 可执行文件路径 |
+| `QODERCLI_BIN` | `qodercli` | 强制覆盖 ACP 通道使用的可执行文件路径（优先级高于 `QODERCLI_CN_BIN`） |
+| `QODERCLI_CN_BIN` | `qoderclicn` | cn 地域 PAT 账号使用的 ACP 可执行文件路径（未设 `QODERCLI_BIN` 时生效） |
 | `MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS` | `15000` | ACP `initialize` 握手超时 |
 | `MAGPIE_QWEN_ACP_PROMPT_TIMEOUT_MS` | `300000` | ACP 单次 `session/prompt` 超时 |
 | `MAGPIE_QWEN_ACP_NATIVE_TOOLS` | 未设置（开启遮蔽） | 设为 `allow` 时关闭 ACP 通道的 `--settings` native 工具遮蔽 |

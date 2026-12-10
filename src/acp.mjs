@@ -43,11 +43,67 @@ const MAX_LINE_BUFFER_BYTES = 16 * 1024 * 1024
  */
 export function acpEnvFor(authLike, baseEnv = process.env) {
   // QoderPatAuth 暴露 personalToken，Magpie 的原始账号对象暴露 key；
-  // 本地 OAuth 的 QoderAuth 两者都没有 pt- 令牌，回退到 qodercli 自己的登录。
-  const candidates = [authLike?.personalToken, authLike?.key, authLike?.account?.key]
+  // 本地 OAuth 的 QoderAuth（带 credentialPath）没有 pt- 令牌，且读取 account 会触发读盘。
+  if (typeof authLike?.credentialPath === 'string' && !authLike?.personalToken && !authLike?.key) {
+    return baseEnv
+  }
+  let accountKey
+  try {
+    accountKey = authLike?.account?.key
+  } catch {
+    accountKey = undefined
+  }
+  const candidates = [authLike?.personalToken, authLike?.key, accountKey]
   const key = candidates.find((value) => typeof value === 'string' && value.trim().startsWith('pt-'))?.trim() ?? ''
   if (!key) return baseEnv
   return { ...baseEnv, QODER_PERSONAL_ACCESS_TOKEN: key }
+}
+
+/**
+ * 解析 ACP 子进程启动配置（可执行文件与环境变量）。
+ *
+ * - 若 `authLike` 不是本地 OAuth 且提供 `getAccessToken`，先调用它以解析/缓存地域
+ *   （`QoderPatAuth` 内部单飞缓存，不会多发请求）；换取失败时兜底回退，不抛错。
+ * - `bin` 优先级：显式 `baseEnv.QODERCLI_BIN` > cn 地域的 `baseEnv.QODERCLI_CN_BIN || 'qoderclicn'` > `'qodercli'`。
+ * - 本地 OAuth 账号（无 `pt-` 令牌）沿用 `'qodercli'` 与已保存的设备登录态。
+ *
+ * @param {{
+ *   personalToken?: unknown,
+ *   key?: unknown,
+ *   region?: unknown,
+ *   credentialPath?: unknown,
+ *   account?: { key?: unknown, region?: unknown },
+ *   getAccessToken?: () => Promise<unknown>,
+ * } | null | undefined} authLike
+ * @param {Record<string, string | undefined>} [baseEnv]
+ * @returns {Promise<{ bin: string, env: Record<string, string | undefined> }>}
+ */
+export async function acpLaunchFor(authLike, baseEnv = process.env) {
+  const env = acpEnvFor(authLike, baseEnv)
+  const hasPat = env !== baseEnv && typeof env?.QODER_PERSONAL_ACCESS_TOKEN === 'string'
+  // 本地 OAuth 的 QoderAuth 实例默认 region 为 cn，但没有 pt- 令牌，保持走 qodercli 设备登录。
+  const isLocalOAuth = !hasPat && typeof authLike?.credentialPath === 'string'
+
+  if (!isLocalOAuth && typeof authLike?.getAccessToken === 'function') {
+    try {
+      await authLike.getAccessToken()
+    } catch {
+      // 换取失败时回退默认二进制，不在构造启动配置阶段抛错。
+    }
+  }
+
+  const explicitBin = typeof baseEnv?.QODERCLI_BIN === 'string' ? baseEnv.QODERCLI_BIN.trim() : ''
+  const cnBin = typeof baseEnv?.QODERCLI_CN_BIN === 'string' ? baseEnv.QODERCLI_CN_BIN.trim() : ''
+  const rawRegion = isLocalOAuth
+    ? ''
+    : (typeof authLike?.region === 'string'
+      ? authLike.region
+      : typeof authLike?.account?.region === 'string'
+        ? authLike.account.region
+        : '')
+  const region = rawRegion.trim().toLowerCase()
+  const bin = explicitBin || (region === 'cn' ? (cnBin || 'qoderclicn') : 'qodercli')
+  return { bin, env }
 }
 
 

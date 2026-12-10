@@ -21,7 +21,7 @@ import { fetchModelCatalog } from './src/catalog.mjs'
 import { createForwarder } from './src/forward.mjs'
 import { fetchQuotaUsage } from './src/usage.mjs'
 import { AccountAuthRegistry } from './src/accounts.mjs'
-import { acpEnvFor, fetchAcpModels, isAcpEnabled, isHttpModel } from './src/acp.mjs'
+import { acpLaunchFor, fetchAcpModels, isAcpEnabled, isHttpModel } from './src/acp.mjs'
 import { createAcpForwarder } from './src/acp-forward.mjs'
 import {
   ALIAS_MODEL,
@@ -166,9 +166,12 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
   const logger = options.logger ?? console
   const promise = (async () => {
     try {
+      const launch = (options.bin && options.env)
+        ? { bin: options.bin, env: options.env }
+        : await acpLaunchFor(authLike, options.baseEnv ?? process.env)
       const models = await fetchModels({
-        bin: process.env.QODERCLI_BIN || undefined,
-        env: acpEnvFor(authLike, process.env),
+        bin: options.bin || launch.bin,
+        env: options.env ?? launch.env,
         initTimeoutMs: envNumber('MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS', 15_000),
         requestTimeoutMs: envNumber('MAGPIE_QWEN_ACP_REQUEST_TIMEOUT_MS', 30_000),
         existingModels,
