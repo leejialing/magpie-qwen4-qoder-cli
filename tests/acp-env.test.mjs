@@ -37,6 +37,7 @@ test('ACP 子进程环境：PAT 账号注入 QODER_PERSONAL_ACCESS_TOKEN，本�
   const base = { PATH: '/bin' }
   const withPat = acpEnvFor({ type: 'api', key: 'pt-demo' }, base)
   assert.equal(withPat.QODER_PERSONAL_ACCESS_TOKEN, 'pt-demo')
+  assert.equal(withPat.QODERCN_PERSONAL_ACCESS_TOKEN, 'pt-demo', 'CN 版 CLI 只认品牌前缀变量')
   assert.equal(withPat.PATH, '/bin')
   assert.equal(base.QODER_PERSONAL_ACCESS_TOKEN, undefined, '不得修改传入的 baseEnv')
   // 账号注册表给的是 QoderPatAuth：令牌在 personalToken / account.key 上，没有顶层 key。
@@ -64,6 +65,7 @@ test('ACP 转发器把当前账号的 PAT 交给子进程（HTTP/ACP 共用同�
 
   assert.equal(spawnedEnv.length, 2)
   assert.equal(spawnedEnv[0].QODER_PERSONAL_ACCESS_TOKEN, 'pt-account-token')
+  assert.equal(spawnedEnv[0].QODERCN_PERSONAL_ACCESS_TOKEN, 'pt-account-token')
   assert.equal(spawnedEnv[0].BASE, '1')
   assert.equal(spawnedEnv[1].QODER_PERSONAL_ACCESS_TOKEN, undefined)
 })

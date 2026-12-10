@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 3.1.2 — 2026-12-10
 
+- **CN 版 CLI 的 PAT 环境变量名修正**：CN 发行版按品牌前缀读 `QODERCN_PERSONAL_ACCESS_TOKEN`，此前只注入 `QODER_PERSONAL_ACCESS_TOKEN`，导致 cn PAT 账号的 ACP 实际回落到 `qodercn login` 的设备登录态（未登录时报 `Authentication required`，登录后则悄悄用登录号计费）。现在两个变量同时注入，cn PAT 无需设备登录即可直接鉴权，额度跟随所选账号。
 - **ACP 按地域选择 CLI 二进制**：新增 `acpLaunchFor`（`src/acp.mjs`），在拉取 ACP 目录与发起对话前复用 `QoderPatAuth.getAccessToken()` 解析账号地域——`cn` 地域 PAT 自动选用 `qoderclicn`（可通过 `QODERCLI_CN_BIN` 覆盖，显式 `QODERCLI_BIN` 优先），国际区与本地 OAuth 账号继续使用 `qodercli`，修复 cn 企业号走 `qodercli` 触发 `identity.job.exchange failed: HTTP 400` 的问题。
 
 ## 3.1.1 — 2026-12-09

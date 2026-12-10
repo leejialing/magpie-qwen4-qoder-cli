@@ -57,7 +57,9 @@ export function acpEnvFor(authLike, baseEnv = process.env) {
   const candidates = [authLike?.personalToken, authLike?.key, accountKey]
   const key = candidates.find((value) => typeof value === 'string' && value.trim().startsWith('pt-'))?.trim() ?? ''
   if (!key) return baseEnv
-  return { ...baseEnv, QODER_PERSONAL_ACCESS_TOKEN: key }
+  // CN 版 CLI 的环境变量带品牌前缀（QODERCN_），国际版是 QODER_；两个都注入，互不干扰。
+  // 只设 QODER_PERSONAL_ACCESS_TOKEN 会让 qoderclicn 的 ACP 回落到设备登录态，PAT 形同虚设。
+  return { ...baseEnv, QODER_PERSONAL_ACCESS_TOKEN: key, QODERCN_PERSONAL_ACCESS_TOKEN: key }
 }
 
 /**
