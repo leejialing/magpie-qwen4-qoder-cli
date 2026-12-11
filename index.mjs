@@ -17,7 +17,7 @@
 
 import { Buffer } from 'node:buffer'
 import { QoderAuth } from './src/qoder-auth.mjs'
-import { fetchModelCatalog } from './src/catalog.mjs'
+import { fetchChatContextWindows, fetchModelCatalog } from './src/catalog.mjs'
 import { createForwarder } from './src/forward.mjs'
 import { fetchQuotaUsage } from './src/usage.mjs'
 import { AccountAuthRegistry } from './src/accounts.mjs'
@@ -85,6 +85,18 @@ const accountCatalogs = new Map()
 let acpCatalogModels = null
 let acpCatalogAt = 0
 let acpCatalogPromise = null
+/** 每个账号自己的 ACP 目录缓存：不同地域/套餐的可用模型与上下文窗口不一样。 */
+const accountAcpCatalogs = new Map()
+
+function acpCatalogSlot(authLike) {
+  if (!authLike || typeof authLike.cacheKey !== 'string') return null
+  let slot = accountAcpCatalogs.get(authLike.cacheKey)
+  if (!slot) {
+    slot = { models: null, at: 0, promise: null }
+    accountAcpCatalogs.set(authLike.cacheKey, slot)
+  }
+  return slot
+}
 
 function catalogSlot(authLike) {
   if (!authLike || typeof authLike.cacheKey !== 'string') return null
@@ -157,10 +169,17 @@ async function refreshCatalog(authLike = null, options = {}) {
 async function refreshAcpCatalog(authLike = null, options = {}) {
   const enabled = options.enabled ?? isAcpEnabled()
   if (!enabled) return null
-  if (!options.force && acpCatalogModels && Date.now() - acpCatalogAt < CATALOG_TTL_MS) {
-    return acpCatalogModels
+  const slot = acpCatalogSlot(authLike)
+  if (!options.force) {
+    if (slot) {
+      if (slot.models && Date.now() - slot.at < CATALOG_TTL_MS) return slot.models
+      if (slot.promise) return slot.promise
+    } else if (acpCatalogModels && Date.now() - acpCatalogAt < CATALOG_TTL_MS) {
+      return acpCatalogModels
+    } else if (acpCatalogPromise) {
+      return acpCatalogPromise
+    }
   }
-  if (acpCatalogPromise && !options.force) return acpCatalogPromise
   const existingModels = accountCatalogModels(authLike) ?? catalogModels ?? undefined
   const fetchModels = options.fetchAcpModelsImpl ?? fetchAcpModels
   const logger = options.logger ?? console
@@ -169,19 +188,40 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
       const launch = (options.bin && options.env)
         ? { bin: options.bin, env: options.env }
         : await acpLaunchFor(authLike, options.baseEnv ?? process.env)
+      // ACP 的 availableModels 不带上下文窗口：用同一账号的 chat 目录给 ACP-only
+      // 模型（dfmodel 等）补真实 max_input_tokens；拉不到就回退 200k 兜底。
+      const contextAuth = options.auth ?? authLike ?? auth
+      let contextWindows
+      try {
+        contextWindows = await fetchChatContextWindows({
+          auth: contextAuth,
+          gatewayBaseUrl: forwarder.gatewayBaseUrlFor(contextAuth),
+          timeoutMs: CATALOG_TIMEOUT_MS,
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          logger,
+        })
+      } catch (error) {
+        logger.warn?.(`[${PROVIDER}] chat 目录拉取失败，ACP 模型上下文沿用兜底值：${error?.message ?? error}`)
+      }
       const models = await fetchModels({
         bin: options.bin || launch.bin,
         env: options.env ?? launch.env,
         initTimeoutMs: envNumber('MAGPIE_QWEN_ACP_INIT_TIMEOUT_MS', 15_000),
         requestTimeoutMs: envNumber('MAGPIE_QWEN_ACP_REQUEST_TIMEOUT_MS', 30_000),
         existingModels,
+        contextWindows,
         probeModels: options.probeModels ?? acpCatalogProbeModels(existingModels),
         logger,
         ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}),
       })
       if (models.length > 0) {
-        acpCatalogModels = models
-        acpCatalogAt = Date.now()
+        if (slot) {
+          slot.models = models
+          slot.at = Date.now()
+        } else {
+          acpCatalogModels = models
+          acpCatalogAt = Date.now()
+        }
         return models
       }
       logger.warn?.(`[${PROVIDER}] ACP 返回的模型目录为空，回退到现有模型目录`)
@@ -190,9 +230,14 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
     }
     return null
   })().finally(() => {
-    if (acpCatalogPromise === promise) acpCatalogPromise = null
+    if (slot) {
+      if (slot.promise === promise) slot.promise = null
+    } else if (acpCatalogPromise === promise) {
+      acpCatalogPromise = null
+    }
   })
-  acpCatalogPromise = promise
+  if (slot) slot.promise = promise
+  else acpCatalogPromise = promise
   return promise
 }
 

@@ -219,14 +219,29 @@ export function parseAcpModelDescription(description) {
 }
 
 /**
+ * 从 chat 目录的窗口表里取模型真值（Map 或普通对象都接受）；取不到返回 undefined。
+ * @param {Map<string, number> | Record<string, number> | null | undefined} contextWindows
+ * @param {string} id
+ * @returns {number | undefined}
+ */
+function catalogContextWindow(contextWindows, id) {
+  if (!contextWindows) return undefined
+  const raw = contextWindows instanceof Map ? contextWindows.get(id) : contextWindows[id]
+  const number = Number(raw)
+  return Number.isFinite(number) && number > 0 ? Math.trunc(number) : undefined
+}
+
+/**
  * 把 ACP `session/new` 返回的单个 availableModels 条目转成插件内部模型条目（与 magpieModel 兼容）。
  *
  * - HTTP 腿的 3 个模型（qmodel_latest / qmodel_38max / qfmodel）优先合并 existingById
  *   （HTTP 目录或 BUILTIN_MODELS），保住真实 contextWindow / reasoningEfforts / isFree；
+ * - ACP-only 模型（dfmodel 等）的上下文先看 `options.contextWindows`（chat 目录真值），
+ *   没有再退回 200k 兜底；
  * - 其余 ACP 模型在 description 里标注 ACP 通道能力。
  *
  * @param {Record<string, any>} entry
- * @param {{ httpModels?: Set<string>, existingById?: Map<string, Record<string, any>> }} [options]
+ * @param {{ httpModels?: Set<string>, existingById?: Map<string, Record<string, any>>, contextWindows?: Map<string, number> | Record<string, number> }} [options]
  */
 export function modelFromAcpEntry(entry, options = {}) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined
@@ -257,7 +272,9 @@ export function modelFromAcpEntry(entry, options = {}) {
   const model = {
     id,
     name,
-    contextWindow: existing?.contextWindow ?? DEFAULT_ACP_CONTEXT_WINDOW,
+    contextWindow: existing?.contextWindow
+      ?? catalogContextWindow(options.contextWindows, id)
+      ?? DEFAULT_ACP_CONTEXT_WINDOW,
     maxTokens: existing?.maxTokens ?? DEFAULT_ACP_MAX_TOKENS,
     input,
     reasoningEfforts: existing?.reasoningEfforts ?? {},
@@ -272,7 +289,7 @@ export function modelFromAcpEntry(entry, options = {}) {
 /**
  * 把 ACP `session/new` 返回的 availableModels 列表转成插件模型表。
  * @param {unknown} availableModels
- * @param {{ existingModels?: Array<Record<string, any>>, httpModels?: Set<string> }} [options]
+ * @param {{ existingModels?: Array<Record<string, any>>, httpModels?: Set<string>, contextWindows?: Map<string, number> | Record<string, number> }} [options]
  */
 export function modelsFromAcpCatalog(availableModels, options = {}) {
   if (!Array.isArray(availableModels)) return []
@@ -285,7 +302,11 @@ export function modelsFromAcpCatalog(availableModels, options = {}) {
   const seen = new Set()
   const models = []
   for (const entry of availableModels) {
-    const model = modelFromAcpEntry(entry, { httpModels: options.httpModels, existingById })
+    const model = modelFromAcpEntry(entry, {
+      httpModels: options.httpModels,
+      existingById,
+      contextWindows: options.contextWindows,
+    })
     if (!model || seen.has(model.id)) continue
     seen.add(model.id)
     models.push(model)
@@ -639,6 +660,7 @@ export function acpCatalogProbeModels(existingModels) {
  *   requestTimeoutMs?: number,
  *   existingModels?: Array<Record<string, any>>,
  *   probeModels?: string[],
+ *   contextWindows?: Map<string, number> | Record<string, number>,
  *   spawnImpl?: typeof spawn,
  *   logger?: { debug?: Function, info?: Function, warn?: Function, error?: Function },
  *   signal?: AbortSignal,
@@ -677,7 +699,10 @@ export async function fetchAcpModels(options = {}) {
       initialized = true
       const session = await client.newSession({ cwd: options.cwd, timeoutMs: options.requestTimeoutMs, signal: options.signal })
       const available = session?.models?.availableModels
-      const models = modelsFromAcpCatalog(available, { existingModels: options.existingModels })
+      const models = modelsFromAcpCatalog(available, {
+        existingModels: options.existingModels,
+        contextWindows: options.contextWindows,
+      })
       if (models.length > 0 || !hasNext) {
         return models
       }

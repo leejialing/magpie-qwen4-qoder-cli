@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.3 — 2026-12-12
+
+- **ACP 模型上下文取真值**：ACP 的 `session/new` 只返回模型 id/名称/描述，不带上下文窗口，此前所有 ACP-only 模型（`dfmodel` 等 18 个）统一兜底 200k，与 Qoder 目录里的真实上限不一致。现在拉取 ACP 目录时同一账号再取一次 `categories=chat` 目录，用 `max_input_tokens` 给 ACP 模型补真实上下文；HTTP 腿模型仍以 qcode 目录/BUILTIN_MODELS 为准，拉取失败回退 200k 兜底，不影响目录可用性。
+- **ACP 目录按账号缓存**（`accountAcpCatalogs`，key 为 `auth.cacheKey`）：cn 与 global 账号的可用模型和窗口不同（实测 cn 的 dfmodel 180k、global 1M），此前全局单槽缓存会被先刷新的账号污染，多账号 provider 读到别人的窗口。
+- 测试 +5：chat 目录解析（过滤 disabled/非 openai/保留键、`context_config['1M']` 回退）、`fetchChatContextWindows` 请求与失败、`contextWindows` 优先级（existing > chat 目录 > 200k）、按账号缓存互不污染。
+
 ## 3.1.2 — 2026-12-10
 
 - **CN 版 CLI 的 PAT 环境变量名修正**：CN 发行版按品牌前缀读 `QODERCN_PERSONAL_ACCESS_TOKEN`，此前只注入 `QODER_PERSONAL_ACCESS_TOKEN`，导致 cn PAT 账号的 ACP 实际回落到 `qodercn login` 的设备登录态（未登录时报 `Authentication required`，登录后则悄悄用登录号计费）。现在两个变量同时注入，cn PAT 无需设备登录即可直接鉴权，额度跟随所选账号。

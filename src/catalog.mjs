@@ -14,6 +14,14 @@ import { sanitizeText } from './forward.mjs'
 /** 目录接口路径（与 qwen-code 1.0.0-preview.2 一致）。 */
 export const CATALOG_PATH = '/api/v3/model/list?categories=qcode'
 
+/**
+ * 聊天模型目录路径。
+ *
+ * `categories=qcode` 只有 3 个 HTTP 模型；ACP-only 模型（dfmodel 等）不在其中，
+ * 它们的 `max_input_tokens` 只有 chat 目录会返回，用来给 ACP 模型补真实上下文。
+ */
+export const CHAT_CATALOG_PATH = '/api/v3/model/list?categories=chat'
+
 /** 思考档位的展示顺序；Qoder 的键与 OpenAI effort 值同名。 */
 const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
@@ -121,7 +129,34 @@ export function modelsFromCatalog(payload) {
 }
 
 /**
- * 用当前 Qoder 凭证拉取模型目录。
+ * 从 `categories=chat` 目录提取「模型 id → 真实输入上限」。
+ *
+ * ACP 的 `session/new` 只返回模型 id/名称/描述，没有上下文窗口；qcode 目录又只有
+ * 3 个 HTTP 模型。dfmodel 等 ACP-only 模型的 `max_input_tokens` 只有 chat 目录
+ * 能拿到，这里解析成 Map 供 src/acp.mjs 给 ACP 模型补真值。
+ * @param {unknown} payload
+ * @returns {Map<string, number>}
+ */
+export function contextWindowsFromChatCatalog(payload) {
+  const rows = payload && typeof payload === 'object' && Array.isArray(payload.chat) ? payload.chat : []
+  const windows = new Map()
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
+    if (typeof row.key !== 'string' || row.key.length === 0) continue
+    // 与模型目录同一套防御：保留键不能当模型 id。
+    if (row.key === '__proto__' || row.key === 'constructor' || row.key === 'prototype') continue
+    if (row.enable === false) continue
+    if (typeof row.format === 'string' && row.format !== 'openai') continue
+    // 与 modelFromCatalogRow 同序：max_input_tokens 是模型上限，context_config 只是账号预设。
+    const window = positive(row.max_input_tokens) ?? positive(row.context_config?.['1M']?.token_count)
+    if (window) windows.set(row.key, window)
+  }
+  return windows
+}
+
+/**
+ * 用当前 Qoder 凭证 GET 一个目录端点并解析 JSON。
+ * @param {string} path
  * @param {{
  *   auth: { getAccessToken: (options?: {forceRefresh?: boolean}) => Promise<string> },
  *   gatewayBaseUrl: string,
@@ -129,11 +164,11 @@ export function modelsFromCatalog(payload) {
  *   clientVersion?: string,
  *   fetchImpl?: typeof fetch,
  *   timeoutMs?: number,
- *   logger?: {warn?: Function, info?: Function},
+ *   label: string,
  * }} options
- * @returns {Promise<Array<Record<string, any>>>}
+ * @returns {Promise<unknown>}
  */
-export async function fetchModelCatalog(options) {
+async function requestCatalog(path, options) {
   const {
     auth,
     gatewayBaseUrl,
@@ -141,13 +176,13 @@ export async function fetchModelCatalog(options) {
     clientVersion = '1.0.0-preview.2',
     fetchImpl = fetch,
     timeoutMs = 5_000,
-    logger,
+    label,
   } = options ?? {}
   if (!auth || typeof auth.getAccessToken !== 'function') throw new Error('缺少 Qoder 凭证管理器')
   if (typeof gatewayBaseUrl !== 'string' || gatewayBaseUrl.length === 0) throw new Error('缺少 Qoder 网关地址')
 
   const token = await auth.getAccessToken()
-  const url = `${String(gatewayBaseUrl).replace(/\/+$/, '')}${CATALOG_PATH}`
+  const url = `${String(gatewayBaseUrl).replace(/\/+$/, '')}${path}`
   const signal = AbortSignal.timeout(Math.max(1_000, Number(timeoutMs) || 5_000))
   const response = await fetchImpl(url, {
     method: 'GET',
@@ -162,17 +197,60 @@ export async function fetchModelCatalog(options) {
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
     // 上游错误体可能回显 token 片段；脱敏并截断后才允许进日志/错误消息。
-    throw new Error(`Qoder 模型目录返回 HTTP ${response.status}${detail ? `：${sanitizeText(detail).slice(0, 300)}` : ''}`)
+    throw new Error(`Qoder ${label}返回 HTTP ${response.status}${detail ? `：${sanitizeText(detail).slice(0, 300)}` : ''}`)
   }
-  let payload
   try {
-    payload = await response.json()
+    return await response.json()
   } catch {
-    throw new Error('Qoder 模型目录返回了非法 JSON')
+    throw new Error(`Qoder ${label}返回了非法 JSON`)
   }
+}
+
+/**
+ * 用当前 Qoder 凭证拉取模型目录。
+ * @param {{
+ *   auth: { getAccessToken: (options?: {forceRefresh?: boolean}) => Promise<string> },
+ *   gatewayBaseUrl: string,
+ *   clientType?: string,
+ *   clientVersion?: string,
+ *   fetchImpl?: typeof fetch,
+ *   timeoutMs?: number,
+ *   logger?: {warn?: Function, info?: Function},
+ * }} options
+ * @returns {Promise<Array<Record<string, any>>>}
+ */
+export async function fetchModelCatalog(options) {
+  const { logger } = options ?? {}
+  const payload = await requestCatalog(CATALOG_PATH, { ...options, label: '模型目录' })
   const models = modelsFromCatalog(payload)
   if (models.length === 0) {
     logger?.warn?.('[magpie-qwen4] Qoder 模型目录为空，沿用内置模型表')
   }
   return models
+}
+
+/**
+ * 用当前 Qoder 凭证拉取 chat 目录的上下文上限表。
+ *
+ * 失败/为空时返回空 Map —— 调用方回退到 `DEFAULT_ACP_CONTEXT_WINDOW`，
+ * 不能因为补上下文失败而弄断 ACP 模型目录。
+ * @param {{
+ *   auth: { getAccessToken: (options?: {forceRefresh?: boolean}) => Promise<string> },
+ *   gatewayBaseUrl: string,
+ *   clientType?: string,
+ *   clientVersion?: string,
+ *   fetchImpl?: typeof fetch,
+ *   timeoutMs?: number,
+ *   logger?: {warn?: Function, info?: Function},
+ * }} options
+ * @returns {Promise<Map<string, number>>}
+ */
+export async function fetchChatContextWindows(options) {
+  const { logger } = options ?? {}
+  const payload = await requestCatalog(CHAT_CATALOG_PATH, { ...options, label: 'chat 目录' })
+  const windows = contextWindowsFromChatCatalog(payload)
+  if (windows.size === 0) {
+    logger?.warn?.('[magpie-qwen4] Qoder chat 目录为空，ACP 模型上下文沿用兜底值')
+  }
+  return windows
 }

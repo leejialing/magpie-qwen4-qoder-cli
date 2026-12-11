@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { CATALOG_PATH, fetchModelCatalog, modelsFromCatalog, reasoningEffortsFrom } from '../src/catalog.mjs'
+import { CATALOG_PATH, CHAT_CATALOG_PATH, contextWindowsFromChatCatalog, fetchChatContextWindows, fetchModelCatalog, modelsFromCatalog, reasoningEffortsFrom } from '../src/catalog.mjs'
 import { _internal } from '../index.mjs'
 
 const payload = {
@@ -139,6 +139,81 @@ test('目录保留键 __proto__ 被过滤，不能当模型 id', () => {
     { key: 'qfmodel', enable: true, format: 'openai', display_name: 'Flash', is_free: true },
   ] })
   assert.deepEqual(models.map((m) => m.id), ['qfmodel'])
+})
+
+test('chat 目录解析出 ACP-only 模型的真实上下文上限', () => {
+  const windows = contextWindowsFromChatCatalog({
+    chat: [
+      { key: 'dfmodel', enable: true, format: 'openai', max_input_tokens: 1_000_000, context_config: { '200K': { token_count: 200_000, is_default: true } } },
+      { key: 'auto', enable: true, format: 'openai', context_config: { '1M': { token_count: 1_000_000 } } },
+      { key: 'disabled-model', enable: false, format: 'openai', max_input_tokens: 1_000_000 },
+      { key: 'other-format', enable: true, format: 'anthropic', max_input_tokens: 1_000_000 },
+      { key: '__proto__', enable: true, format: 'openai', max_input_tokens: 1_000_000 },
+      { key: 'no-window', enable: true, format: 'openai' },
+      { key: 'bad-window', enable: true, format: 'openai', max_input_tokens: -1 },
+    ],
+  })
+  assert.deepEqual([...windows], [['dfmodel', 1_000_000], ['auto', 1_000_000]])
+  assert.deepEqual([...contextWindowsFromChatCatalog(null)], [])
+  assert.deepEqual([...contextWindowsFromChatCatalog({ chat: 'nope' })], [])
+})
+
+test('fetchChatContextWindows 打 chat 目录并返回窗口表', async () => {
+  const seen = []
+  const windows = await fetchChatContextWindows({
+    auth: { getAccessToken: async () => 'token-1' },
+    gatewayBaseUrl: 'https://gateway.example.test/qsvr/',
+    fetchImpl: async (url, init) => {
+      seen.push({ url, headers: init.headers })
+      return new Response(JSON.stringify({ chat: [
+        { key: 'dfmodel', enable: true, format: 'openai', max_input_tokens: 1_000_000 },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+  })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].url, `https://gateway.example.test/qsvr${CHAT_CATALOG_PATH}`)
+  assert.equal(seen[0].headers.Authorization, 'Bearer token-1')
+  assert.equal(windows.get('dfmodel'), 1_000_000)
+})
+
+test('fetchChatContextWindows 在上游失败时抛错（调用方回退兜底）', async () => {
+  await assert.rejects(() => fetchChatContextWindows({
+    auth: { getAccessToken: async () => 'token-1' },
+    gatewayBaseUrl: 'https://gateway.example.test/qsvr',
+    fetchImpl: async () => new Response('nope', { status: 503 }),
+  }), /HTTP 503/)
+})
+
+test('ACP 目录按账号缓存：cn 与 global 各拿自己的窗口，不互相污染', async () => {
+  const { refreshAcpCatalog } = _internal
+  const fetchImpl = async (_url, init) => {
+    const token = String(init?.headers?.Authorization ?? '').replace(/^Bearer /, '')
+    const maxInput = token === 'global' ? 1_000_000 : 180_000
+    return new Response(JSON.stringify({ chat: [
+      { key: 'dfmodel', enable: true, format: 'openai', max_input_tokens: maxInput },
+    ] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  const fetchAcpModelsImpl = async ({ contextWindows }) => [
+    { id: 'dfmodel', contextWindow: contextWindows?.get('dfmodel') },
+  ]
+  const mkAuth = (region) => ({
+    region,
+    cacheKey: `test-acp-${region}`,
+    getAccessToken: async () => region,
+  })
+  const common = { bin: '/bin/true', env: {}, fetchImpl, fetchAcpModelsImpl, logger: { warn() {} } }
+
+  const cn = await refreshAcpCatalog(mkAuth('cn'), common)
+  const global = await refreshAcpCatalog(mkAuth('global'), common)
+  assert.equal(cn[0].contextWindow, 180_000)
+  assert.equal(global[0].contextWindow, 1_000_000)
+
+  // 第二次调用命中各自账号的缓存（不再打 chat 目录）。
+  let hits = 0
+  const countingFetch = async () => { hits += 1; return new Response('{}', { status: 500 }) }
+  const again = await refreshAcpCatalog(mkAuth('cn'), { ...common, fetchImpl: countingFetch })
+  assert.equal(hits, 0)
+  assert.equal(again[0].contextWindow, 180_000)
 })
 
 test('refreshCatalog(null)：冷启动先换令牌/读 account 纠正地域，直接打 global 网关不先发 cn 请求', async () => {

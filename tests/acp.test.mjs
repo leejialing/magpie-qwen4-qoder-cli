@@ -178,6 +178,29 @@ test('parseAcpModelDescription 与 modelsFromAcpCatalog：解析 Vision/倍率�
   assert.equal(modelFromAcpEntry({ modelId: 'constructor' }), undefined)
 })
 
+test('modelsFromAcpCatalog：ACP-only 模型上下文取 chat 目录真值，existing 优先，缺失才回退 200k', () => {
+  const models = modelsFromAcpCatalog([
+    { modelId: 'dfmodel', name: 'DeepSeek-Flash', description: '' },
+    { modelId: 'dmodel', name: 'DeepSeek-V4-Pro', description: '' },
+    { modelId: 'unknown-model', name: 'Unknown', description: '' },
+  ], { contextWindows: new Map([['dfmodel', 1_000_000], ['dmodel', 128_000]]) })
+  assert.equal(models[0].contextWindow, 1_000_000)
+  assert.equal(models[1].contextWindow, 128_000)
+  assert.equal(models[2].contextWindow, 200_000)
+
+  // existing（HTTP 目录 / BUILTIN_MODELS）优先于 chat 目录。
+  const withExisting = modelsFromAcpCatalog([{ modelId: 'dfmodel', description: '' }], {
+    existingModels: [{ id: 'dfmodel', contextWindow: 64_000 }],
+    contextWindows: new Map([['dfmodel', 1_000_000]]),
+  })
+  assert.equal(withExisting[0].contextWindow, 64_000)
+
+  // 普通对象与非法值都不影响兜底。
+  assert.equal(modelFromAcpEntry({ modelId: 'dfmodel' }, { contextWindows: { dfmodel: 1_000_000 } }).contextWindow, 1_000_000)
+  assert.equal(modelFromAcpEntry({ modelId: 'dfmodel' }, { contextWindows: { dfmodel: -5 } }).contextWindow, 200_000)
+  assert.equal(modelFromAcpEntry({ modelId: 'dfmodel' }, { contextWindows: new Map() }).contextWindow, 200_000)
+})
+
 test('translateAcpUpdate：ACP tool_call / tool_call_update 通知忽略（工具走 MCP 桥接）', () => {
   assert.deepEqual(
     translateAcpUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello' } }),
@@ -928,6 +951,7 @@ test('ACP 目录发现：启动带原生探测 --model，过滤自定义 provide
   // 1. 过滤 availableModels 里的 magpie/* 自定义模型，并验证首次探测带 --model qmodel_latest。
   const firstRunArgs = []
   const filtered = await fetchAcpModels({
+    contextWindows: new Map([['dfmodel', 1_000_000]]),
     spawnImpl: (_bin, args) => {
       firstRunArgs.push(args)
       const { child } = makeFakeChild((msg, io) => {
@@ -954,6 +978,7 @@ test('ACP 目录发现：启动带原生探测 --model，过滤自定义 provide
   })
   assert.deepEqual(firstRunArgs, [['--acp', '--model', 'qmodel_latest']])
   assert.deepEqual(filtered.map((m) => m.id), ['qmodel_latest', 'dfmodel'])
+  assert.equal(filtered.find((m) => m.id === 'dfmodel').contextWindow, 1_000_000)
 
   // 2. 首选探测模型在当前账号/地域不可用时，记录原因并降级到备用原生 id。
   const fallbackArgs = []
