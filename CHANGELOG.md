@@ -2,9 +2,9 @@
 
 ## 3.1.3 — 2026-12-12
 
-- **ACP 模型上下文取真值**：ACP 的 `session/new` 只返回模型 id/名称/描述，不带上下文窗口，此前所有 ACP-only 模型（`dfmodel` 等 18 个）统一兜底 200k，与 Qoder 目录里的真实上限不一致。现在拉取 ACP 目录时同一账号再取一次 `categories=chat` 目录，用 `max_input_tokens` 给 ACP 模型补真实上下文；HTTP 腿模型仍以 qcode 目录/BUILTIN_MODELS 为准，拉取失败回退 200k 兜底，不影响目录可用性。
-- **ACP 目录按账号缓存**（`accountAcpCatalogs`，key 为 `auth.cacheKey`）：cn 与 global 账号的可用模型和窗口不同（实测 cn 的 dfmodel 180k、global 1M），此前全局单槽缓存会被先刷新的账号污染，多账号 provider 读到别人的窗口。
-- 测试 +5：chat 目录解析（过滤 disabled/非 openai/保留键、`context_config['1M']` 回退）、`fetchChatContextWindows` 请求与失败、`contextWindows` 优先级（existing > chat 目录 > 200k）、按账号缓存互不污染。
+- **ACP 模型上下文取目录最大可选档**：ACP 的 `session/new` 只返回模型 id/名称/描述，不带上下文窗口，此前所有 ACP-only 模型（`dfmodel` 等 18 个）统一兜底 200k，与 Qoder 客户端显示的上限不一致。现在拉取 ACP 目录时同一账号再取一次 `categories=chat` 目录，取 `max_input_tokens` 与 `context_config` 各档（1M/400K/200K）中的最大值给 ACP 模型补窗口；`max_input_tokens` 是 HTTP chat 端标注、且常被未来客户端版本行占位，实测偏小（dmodel 标 96k、dfmodel 标 180k，ACP 腿 450k/260k tokens 仍正常应答），不作为 ACP 上限。HTTP 腿模型仍以 qcode 目录/BUILTIN_MODELS 为准，拉取失败回退 200k 兜底，不影响目录可用性。
+- **ACP 目录按账号缓存**（`accountAcpCatalogs`，key 为 `auth.cacheKey`）：cn 与 global 账号的可用模型不同（chat 目录 cn 16 行 / global 19 行），此前全局单槽缓存会被先刷新的账号污染，多账号 provider 读到别人的模型表。
+- 测试 +5：chat 目录解析（取最大档、过滤 disabled/非 openai/保留键、只有 `max_input_tokens` 时回退）、`fetchChatContextWindows` 请求与失败、`contextWindows` 优先级（existing > chat 目录 > 200k）、按账号缓存互不污染。
 
 ## 3.1.2 — 2026-12-10
 

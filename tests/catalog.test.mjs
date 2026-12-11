@@ -141,11 +141,12 @@ test('目录保留键 __proto__ 被过滤，不能当模型 id', () => {
   assert.deepEqual(models.map((m) => m.id), ['qfmodel'])
 })
 
-test('chat 目录解析出 ACP-only 模型的真实上下文上限', () => {
+test('chat 目录解析出 ACP 模型的可用上下文上限（取最大可选档）', () => {
   const windows = contextWindowsFromChatCatalog({
     chat: [
-      { key: 'dfmodel', enable: true, format: 'openai', max_input_tokens: 1_000_000, context_config: { '200K': { token_count: 200_000, is_default: true } } },
+      { key: 'dfmodel', enable: true, format: 'openai', max_input_tokens: 180_000, context_config: { '1M': { token_count: 1_000_000 }, '200K': { token_count: 200_000, is_default: true }, '400K': { token_count: 400_000 } } },
       { key: 'auto', enable: true, format: 'openai', context_config: { '1M': { token_count: 1_000_000 } } },
+      { key: 'max-only', enable: true, format: 'openai', max_input_tokens: 96_000 },
       { key: 'disabled-model', enable: false, format: 'openai', max_input_tokens: 1_000_000 },
       { key: 'other-format', enable: true, format: 'anthropic', max_input_tokens: 1_000_000 },
       { key: '__proto__', enable: true, format: 'openai', max_input_tokens: 1_000_000 },
@@ -153,7 +154,11 @@ test('chat 目录解析出 ACP-only 模型的真实上下文上限', () => {
       { key: 'bad-window', enable: true, format: 'openai', max_input_tokens: -1 },
     ],
   })
-  assert.deepEqual([...windows], [['dfmodel', 1_000_000], ['auto', 1_000_000]])
+  assert.deepEqual([...windows], [
+    ['dfmodel', 1_000_000],
+    ['auto', 1_000_000],
+    ['max-only', 96_000],
+  ])
   assert.deepEqual([...contextWindowsFromChatCatalog(null)], [])
   assert.deepEqual([...contextWindowsFromChatCatalog({ chat: 'nope' })], [])
 })

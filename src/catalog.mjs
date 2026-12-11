@@ -35,6 +35,30 @@ function positive(value) {
 }
 
 /**
+ * 取目录行能给的最大上下文窗口。
+ *
+ * `max_input_tokens` 是 HTTP chat 端的标注，CN 目录里常被「未来客户端版本」的行占位
+ * （`minimal_version.vsc = 999.999.999`），实测偏小：dmodel 标 96k、dfmodel 标 180k，
+ * 但 ACP 腿 450k/260k tokens 都能正常应答。`context_config` 是 Qoder 客户端给该模型的
+ * 可选窗口档（1M/400K/200K），取最大档才和客户端里看到的上限一致。
+ */
+function largestContextWindow(row) {
+  const candidates = [row?.max_input_tokens]
+  const config = row?.context_config
+  if (config && typeof config === 'object' && !Array.isArray(config)) {
+    for (const value of Object.values(config)) {
+      if (value && typeof value === 'object') candidates.push(value.token_count ?? value.tokens)
+    }
+  }
+  let best
+  for (const candidate of candidates) {
+    const window = positive(candidate)
+    if (window && (!best || window > best)) best = window
+  }
+  return best
+}
+
+/**
  * 从 thinking_config 推导 DSH 的 reasoningEfforts 映射。
  * `off` 映射到 Responses 协议的 `none`；`disabled` 不存在时不给 off。
  * @param {Record<string, any>} row
@@ -147,8 +171,8 @@ export function contextWindowsFromChatCatalog(payload) {
     if (row.key === '__proto__' || row.key === 'constructor' || row.key === 'prototype') continue
     if (row.enable === false) continue
     if (typeof row.format === 'string' && row.format !== 'openai') continue
-    // 与 modelFromCatalogRow 同序：max_input_tokens 是模型上限，context_config 只是账号预设。
-    const window = positive(row.max_input_tokens) ?? positive(row.context_config?.['1M']?.token_count)
+    // ACP 腿的可用窗口取目录里能给出的最大档（context_config 最大档；缺失才用 max_input_tokens）。
+    const window = largestContextWindow(row)
     if (window) windows.set(row.key, window)
   }
   return windows
