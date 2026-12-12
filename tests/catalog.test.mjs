@@ -273,3 +273,27 @@ test('refreshCatalog(null)：auth 仅在 getAccessToken 后才确定地域时也
   assert.equal(seenUrls[0], `https://api2.qoder.sh/qsvr${CATALOG_PATH}`)
   assert.equal(models?.length, 3)
 })
+
+test('fetchModelCatalog：401 强制刷新 token 后重试一次', async () => {
+  const refreshArgs = []
+  const authHeaders = []
+  const auth = {
+    async getAccessToken(args) {
+      refreshArgs.push(args)
+      return authHeaders.length === 0 ? 'token-old' : 'token-new'
+    },
+  }
+  const models = await fetchModelCatalog({
+    auth,
+    gatewayBaseUrl: 'https://gateway.example.test/qsvr',
+    fetchImpl: async (url, init) => {
+      authHeaders.push(init.headers.Authorization)
+      return authHeaders.length === 1
+        ? new Response('', { status: 401 })
+        : new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    },
+  })
+  assert.deepEqual(refreshArgs, [undefined, { forceRefresh: true }])
+  assert.deepEqual(authHeaders, ['Bearer token-old', 'Bearer token-new'])
+  assert.equal(models.length, 3)
+})

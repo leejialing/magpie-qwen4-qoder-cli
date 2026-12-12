@@ -205,19 +205,31 @@ async function requestCatalog(path, options) {
   if (!auth || typeof auth.getAccessToken !== 'function') throw new Error('缺少 Qoder 凭证管理器')
   if (typeof gatewayBaseUrl !== 'string' || gatewayBaseUrl.length === 0) throw new Error('缺少 Qoder 网关地址')
 
-  const token = await auth.getAccessToken()
-  const url = `${String(gatewayBaseUrl).replace(/\/+$/, '')}${path}`
-  const signal = AbortSignal.timeout(Math.max(1_000, Number(timeoutMs) || 5_000))
-  const response = await fetchImpl(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-      'Cosy-ClientType': String(clientType),
-      'Cosy-Version': String(clientVersion),
-    },
-    signal,
-  })
+  const send = async (forceRefresh) => {
+    const token = await auth.getAccessToken(forceRefresh ? { forceRefresh: true } : undefined)
+    const url = `${String(gatewayBaseUrl).replace(/\/+$/, '')}${path}`
+    const signal = AbortSignal.timeout(Math.max(1_000, Number(timeoutMs) || 5_000))
+    return fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        'Cosy-ClientType': String(clientType),
+        'Cosy-Version': String(clientVersion),
+      },
+      signal,
+    })
+  }
+  let response = await send(false)
+  // 缓存令牌可能被上游中途作废（TOKEN_EXPIRE）：与推理路径一致，401 强制刷新后重试一次。
+  if (response.status === 401) {
+    try {
+      await response.body?.cancel()
+    } catch {
+      // 忽略
+    }
+    response = await send(true)
+  }
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
     // 上游错误体可能回显 token 片段；脱敏并截断后才允许进日志/错误消息。

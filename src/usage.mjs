@@ -200,23 +200,35 @@ export async function fetchQuotaUsage(options) {
   const { auth, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS } = options ?? {}
   if (!auth || typeof auth.getAccessToken !== 'function') throw new Error('缺少 Qoder 凭证管理器')
   // 先换/读令牌再定地域：PAT 账号换取 jobToken 后才知道地域，
-  // QoderAuth 读 account 时也会把缺省值纠正成账号实际地域。
-  const token = await auth.getAccessToken()
-  const account = auth.account
-  const region = normalizeRegion(options?.region ?? auth.region ?? account?.region)
-  const base = String(
-    options?.openApiBaseUrl ?? regionEndpoints(region).openApiBaseUrl,
-  ).replace(/\/+$/, '')
-  const response = await fetchImpl(`${base}${QUOTA_PATH}`, {
-    method: 'GET',
-    headers: {
-      ...regionHeaders(region),
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-      'Cosy-ClientType': '13',
-    },
-    signal: AbortSignal.timeout(Math.max(1_000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS)),
-  })
+  // QoderAuth 读 account 时也会把缺省值纠正成账号实际地域。刷新后地域可能变化，每次重算。
+  const request = async (forceRefresh) => {
+    const token = await auth.getAccessToken(forceRefresh ? { forceRefresh: true } : undefined)
+    const account = auth.account
+    const region = normalizeRegion(options?.region ?? auth.region ?? account?.region)
+    const base = String(
+      options?.openApiBaseUrl ?? regionEndpoints(region).openApiBaseUrl,
+    ).replace(/\/+$/, '')
+    return fetchImpl(`${base}${QUOTA_PATH}`, {
+      method: 'GET',
+      headers: {
+        ...regionHeaders(region),
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        'Cosy-ClientType': '13',
+      },
+      signal: AbortSignal.timeout(Math.max(1_000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS)),
+    })
+  }
+  let response = await request(false)
+  // 缓存里的 jobToken 可能被上游中途作废（TOKEN_EXPIRE）：与推理路径一致，401 强制刷新后重试一次。
+  if (response.status === 401) {
+    try {
+      await response.body?.cancel()
+    } catch {
+      // 忽略
+    }
+    response = await request(true)
+  }
   if (response.status === 401 || response.status === 403) {
     throw new QoderAuthError('invalid_grant', `Qoder 拒绝了额度查询（HTTP ${response.status}）。`, {
       status: response.status,

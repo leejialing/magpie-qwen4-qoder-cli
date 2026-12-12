@@ -276,3 +276,53 @@ test('fetchQuotaUsage：PAT 冷启动先 getAccessToken 探测地域，再决定
   assert.equal(calls[0].init.headers.Authorization, 'Bearer job-tok-global')
   assert.equal(out.plan, 'personal_professional_trial')
 })
+
+test('fetchQuotaUsage：401 强制刷新 token 后重试一次', async () => {
+  const refreshArgs = []
+  const authHeaders = []
+  const auth = {
+    region: 'global',
+    account: { region: 'global' },
+    async getAccessToken(args) {
+      refreshArgs.push(args)
+      return authHeaders.length === 0 ? 'tok-old' : 'tok-new'
+    },
+  }
+  const out = await fetchQuotaUsage({
+    auth,
+    fetchImpl: async (url, init) => {
+      authHeaders.push(init.headers.Authorization)
+      return authHeaders.length === 1
+        ? new Response('', { status: 401 })
+        : new Response(JSON.stringify(payload()), { status: 200 })
+    },
+  })
+  assert.deepEqual(refreshArgs, [undefined, { forceRefresh: true }])
+  assert.deepEqual(authHeaders, ['Bearer tok-old', 'Bearer tok-new'])
+  assert.equal(out.plan, 'personal_professional_trial')
+})
+
+test('fetchQuotaUsage：持续 401 只重试一次，403 不刷新 token', async () => {
+  let fetches = 0
+  let refreshes = 0
+  const auth = {
+    region: 'global',
+    account: { region: 'global' },
+    async getAccessToken(args) {
+      if (args?.forceRefresh) refreshes += 1
+      return 'tok'
+    },
+  }
+  await assert.rejects(
+    fetchQuotaUsage({ auth, fetchImpl: async () => { fetches += 1; return new Response('', { status: 401 }) } }),
+    (error) => error.code === 'invalid_grant',
+  )
+  assert.equal(fetches, 2)
+  assert.equal(refreshes, 1)
+  await assert.rejects(
+    fetchQuotaUsage({ auth, fetchImpl: async () => { fetches += 1; return new Response('', { status: 403 }) } }),
+    (error) => error.code === 'invalid_grant',
+  )
+  assert.equal(fetches, 3, '403 不重试')
+  assert.equal(refreshes, 1)
+})

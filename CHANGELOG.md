@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.1.4 — 2026-12-13
+
+- **额度与目录查询遇 401 强制刷新重试一次**：长驻插件宿主会在内存缓存 PAT 换来的 jobToken（24h），上游可能中途作废（`TOKEN_EXPIRE / token is not active`），而额度（`fetchQuotaUsage`）与目录（`requestCatalog`）此前对 401 直接报错、不重试，导致该账号用量持续显示「额度查询失败（HTTP 401）」直到 token 过期或宿主重启。现在与推理路径（`forward.mjs` callUpstream）一致：401 时 `getAccessToken({ forceRefresh: true })` 后重试一次，额度路径刷新后重算地域/主机；403 不重试（可能是账号权限而非令牌失效）。
+- 测试 +3：额度 401 刷新重试、持续 401 只重试一次且 403 不刷新、目录 401 刷新重试。
+
 ## 3.1.3 — 2026-12-12
 
 - **ACP 模型上下文取目录最大可选档**：ACP 的 `session/new` 只返回模型 id/名称/描述，不带上下文窗口，此前所有 ACP-only 模型（`dfmodel` 等 18 个）统一兜底 200k，与 Qoder 客户端显示的上限不一致。现在拉取 ACP 目录时同一账号再取一次 `categories=chat` 目录，取 `max_input_tokens` 与 `context_config` 各档（1M/400K/200K）中的最大值给 ACP 模型补窗口；`max_input_tokens` 是 HTTP chat 端标注、且常被未来客户端版本行占位，实测偏小（dmodel 标 96k、dfmodel 标 180k，ACP 腿 450k/260k tokens 仍正常应答），不作为 ACP 上限。HTTP 腿模型仍以 qcode 目录/BUILTIN_MODELS 为准，拉取失败回退 200k 兜底，不影响目录可用性。
