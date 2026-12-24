@@ -18,6 +18,12 @@
 import { Buffer } from 'node:buffer'
 import { QoderAuth } from './src/qoder-auth.mjs'
 import { fetchChatContextWindows, fetchModelCatalog } from './src/catalog.mjs'
+import {
+  catalogCacheKey,
+  loadAnyCatalogModels,
+  loadCatalogModels,
+  saveCatalogModels,
+} from './src/catalog-cache.mjs'
 import { createForwarder } from './src/forward.mjs'
 import { fetchQuotaUsage } from './src/usage.mjs'
 import { AccountAuthRegistry } from './src/accounts.mjs'
@@ -25,6 +31,7 @@ import { acpCatalogProbeModels, acpLaunchFor, fetchAcpModels, isAcpEnabled, isHt
 import { createAcpForwarder } from './src/acp-forward.mjs'
 import {
   ALIAS_MODEL,
+  BUILTIN_MODELS,
   DUMMY_BASE,
   PROVIDER,
   PROVIDER_NAME,
@@ -108,14 +115,89 @@ function catalogSlot(authLike) {
   return slot
 }
 
-/** 某个账号已经拉到的目录（可能还没拉过）。 */
-function accountCatalogModels(authLike) {
+/** 读取某账号（或默认路径）的内存/磁盘 HTTP 目录；命中磁盘时回填内存但保持 at=0 以便后续刷新。 */
+function cachedHttpCatalogModels(authLike, options = {}) {
   const slot = catalogSlot(authLike)
-  return slot ? slot.models : null
+  if (slot) {
+    if (slot.models && slot.models.length > 0) return slot.models
+    const persisted = loadCatalogModels('http', catalogCacheKey(authLike), options)
+    if (persisted && persisted.length > 0) {
+      slot.models = persisted
+      return persisted
+    }
+    return null
+  }
+  if (catalogModels && catalogModels.length > 0) return catalogModels
+  const persisted = loadCatalogModels('http', catalogCacheKey(null), options)
+  if (persisted && persisted.length > 0) {
+    catalogModels = persisted
+    forwarder.setModels(persisted)
+    return persisted
+  }
+  return null
+}
+
+/** 读取某账号（或默认路径）的内存/磁盘 ACP 目录；命中磁盘时回填内存但保持 at=0 以便后续刷新。 */
+function cachedAcpCatalogModels(authLike, options = {}) {
+  const slot = acpCatalogSlot(authLike)
+  if (slot) {
+    if (slot.models && slot.models.length > 0) return slot.models
+    const persisted = loadCatalogModels('acp', catalogCacheKey(authLike), options)
+    if (persisted && persisted.length > 0) {
+      slot.models = persisted
+      return persisted
+    }
+    return null
+  }
+  if (acpCatalogModels && acpCatalogModels.length > 0) return acpCatalogModels
+  const persisted = loadCatalogModels('acp', catalogCacheKey(null), options)
+  if (persisted && persisted.length > 0) {
+    acpCatalogModels = persisted
+    return persisted
+  }
+  return null
+}
+
+/** 某个账号已经拉到的目录（内存或磁盘缓存）。 */
+function accountCatalogModels(authLike, options = {}) {
+  return authLike && typeof authLike.cacheKey === 'string'
+    ? cachedHttpCatalogModels(authLike, options)
+    : null
+}
+
+/** 插件启动 config(cfg) 阶段的初始模型表：优先磁盘缓存，从未拉取过才退回内置表。 */
+function initialMagpieModels(options = {}) {
+  if (isAcpEnabled()) {
+    const persistedAcp = acpCatalogModels ?? loadAnyCatalogModels('acp', options)
+    if (persistedAcp && persistedAcp.length > 0) {
+      return magpieModelsFromCatalog(persistedAcp) ?? staticMagpieModels()
+    }
+  }
+  const persistedHttp = catalogModels ?? loadAnyCatalogModels('http', options)
+  if (persistedHttp && persistedHttp.length > 0) {
+    return magpieModelsFromCatalog(persistedHttp) ?? staticMagpieModels()
+  }
+  return staticMagpieModels()
+}
+
+/** 仅用于单测模拟冷启动：清空进程内目录缓存。 */
+function resetCatalogMemory() {
+  catalogModels = null
+  catalogAt = 0
+  catalogPromise = null
+  accountCatalogs.clear()
+  acpCatalogModels = null
+  acpCatalogAt = 0
+  acpCatalogPromise = null
+  accountAcpCatalogs.clear()
+  forwarder.setModels(BUILTIN_MODELS)
 }
 
 async function refreshCatalog(authLike = null, options = {}) {
   const slot = catalogSlot(authLike)
+  const cacheKey = catalogCacheKey(authLike)
+  const cacheOpts = options.cachePath ? { cachePath: options.cachePath } : {}
+  const logger = options.logger ?? console
   if (!options.force) {
     if (slot) {
       if (slot.models && Date.now() - slot.at < CATALOG_TTL_MS) return slot.models
@@ -148,12 +230,19 @@ async function refreshCatalog(authLike = null, options = {}) {
           catalogAt = Date.now()
           forwarder.setModels(models)
         }
+        saveCatalogModels('http', cacheKey, models, { ...cacheOpts, logger })
         return models
       }
     } catch (error) {
-      console.warn(`[${PROVIDER}] 模型目录拉取失败，沿用内置模型表：${error?.message ?? error}`)
+      const persisted = cachedHttpCatalogModels(authLike, cacheOpts)
+      if (persisted && persisted.length > 0) {
+        logger.warn?.(`[${PROVIDER}] 模型目录拉取失败，沿用已持久化目录：${error?.message ?? error}`)
+        return persisted
+      }
+      logger.warn?.(`[${PROVIDER}] 模型目录拉取失败，沿用内置模型表：${error?.message ?? error}`)
+      return null
     }
-    return null
+    return cachedHttpCatalogModels(authLike, cacheOpts)
   })().finally(() => {
     if (slot) {
       if (slot.promise === promise) slot.promise = null
@@ -170,6 +259,8 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
   const enabled = options.enabled ?? isAcpEnabled()
   if (!enabled) return null
   const slot = acpCatalogSlot(authLike)
+  const cacheKey = catalogCacheKey(authLike)
+  const cacheOpts = options.cachePath ? { cachePath: options.cachePath } : {}
   if (!options.force) {
     if (slot) {
       if (slot.models && Date.now() - slot.at < CATALOG_TTL_MS) return slot.models
@@ -180,7 +271,9 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
       return acpCatalogPromise
     }
   }
-  const existingModels = accountCatalogModels(authLike) ?? catalogModels ?? undefined
+  const existingModels = cachedHttpCatalogModels(authLike, cacheOpts)
+    ?? cachedHttpCatalogModels(null, cacheOpts)
+    ?? undefined
   const fetchModels = options.fetchAcpModelsImpl ?? fetchAcpModels
   const logger = options.logger ?? console
   const promise = (async () => {
@@ -222,10 +315,21 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
           acpCatalogModels = models
           acpCatalogAt = Date.now()
         }
+        saveCatalogModels('acp', cacheKey, models, { ...cacheOpts, logger })
         return models
+      }
+      const persisted = cachedAcpCatalogModels(authLike, cacheOpts)
+      if (persisted && persisted.length > 0) {
+        logger.warn?.(`[${PROVIDER}] ACP 返回的模型目录为空，沿用已持久化目录`)
+        return persisted
       }
       logger.warn?.(`[${PROVIDER}] ACP 返回的模型目录为空，回退到现有模型目录`)
     } catch (error) {
+      const persisted = cachedAcpCatalogModels(authLike, cacheOpts)
+      if (persisted && persisted.length > 0) {
+        logger.warn?.(`[${PROVIDER}] ACP 模型目录拉取失败（${error?.message ?? error}），沿用已持久化目录`)
+        return persisted
+      }
       logger.warn?.(`[${PROVIDER}] ACP 模型目录拉取失败（${error?.message ?? error}），回退到现有模型目录`)
     }
     return null
@@ -241,12 +345,60 @@ async function refreshAcpCatalog(authLike = null, options = {}) {
   return promise
 }
 
+/** 构造 provider.models() 回调（可注入刷新实现便于单测冷启动与不返回场景）。 */
+function createProviderModels({
+  refreshHttp = refreshCatalog,
+  refreshAcp = refreshAcpCatalog,
+  acpEnabled = () => isAcpEnabled(),
+  cachePath,
+} = {}) {
+  const cacheOpts = cachePath ? { cachePath } : {}
+  return async function models(provider, { auth: account } = {}) {
+    const fallback = provider?.models ?? staticMagpieModels()
+    const accountAuth = account && account.type === 'api' ? accountAuths.for(account) : null
+    if (acpEnabled()) {
+      const cachedAcp = cachedAcpCatalogModels(accountAuth, cacheOpts)
+      if (cachedAcp && cachedAcp.length > 0) {
+        // 冷启动已有持久化 ACP 目录：立即返回完整目录避免 Magpie 摘牌，同时后台单飞刷新。
+        refreshAcp(accountAuth, cacheOpts).catch(() => {})
+        return magpieModelsFromCatalog(cachedAcp) ?? fallback
+      }
+      try {
+        const acpModels = await refreshAcp(accountAuth, cacheOpts)
+        if (acpModels && acpModels.length > 0) {
+          return magpieModelsFromCatalog(acpModels) ?? fallback
+        }
+      } catch {
+        // ACP 拉取异常时继续回退到 HTTP 目录或兜底表。
+      }
+    }
+    const cachedHttp = cachedHttpCatalogModels(accountAuth, cacheOpts)
+    if (cachedHttp && cachedHttp.length > 0) {
+      refreshHttp(accountAuth, cacheOpts).catch(() => {})
+      return magpieModelsFromCatalog(cachedHttp) ?? fallback
+    }
+    try {
+      const httpModels = await refreshHttp(accountAuth, cacheOpts)
+      return magpieModelsFromCatalog(
+        httpModels
+          ?? cachedHttpCatalogModels(accountAuth, cacheOpts)
+          ?? cachedHttpCatalogModels(null, cacheOpts),
+      ) ?? fallback
+    } catch {
+      return magpieModelsFromCatalog(
+        cachedHttpCatalogModels(accountAuth, cacheOpts)
+          ?? cachedHttpCatalogModels(null, cacheOpts),
+      ) ?? fallback
+    }
+  }
+}
+
 /** 解析请求体并按模型决定走 HTTP 腿还是 ACP 腿（可注入依赖便于单测）。 */
 export function createRouterFetch({
   httpForwarder = forwarder,
   acp = acpForwarder,
   acpEnabled = () => isAcpEnabled(),
-  getAcpModels = () => acpCatalogModels,
+  getAcpModels = () => cachedAcpCatalogModels(null),
 } = {}) {
   return async function routerFetch(input, init = {}, context = {}) {
     if (!acpEnabled()) return httpForwarder.fetch(input, init, context)
@@ -314,7 +466,8 @@ const routeFetch = createRouterFetch()
 
 /** Magpie 1.x 插件入口（default.server）。 */
 export async function QwenCodeDirectPlugin() {
-  // 启动时后台拉一次目录，让首批请求就能用上真实的思考档位/上下文上限。
+  // 冷启动先回填已持久化的默认目录（同步无网络），再后台拉一次新鲜目录。
+  cachedHttpCatalogModels(null)
   refreshCatalog(null).catch(() => {})
   return {
     // magpie 把会话 id（DSH 的 x-deepseek-harness-session-id 等）在这里告知；
@@ -333,7 +486,7 @@ export async function QwenCodeDirectPlugin() {
         name: PROVIDER_NAME,
         npm: '@ai-sdk/openai-compatible',
         api: DUMMY_BASE,
-        models: staticMagpieModels(),
+        models: initialMagpieModels(),
       }
     },
 
@@ -406,22 +559,7 @@ export async function QwenCodeDirectPlugin() {
     },
     provider: {
       id: PROVIDER,
-      async models(provider, { auth: account } = {}) {
-        const fallback = provider?.models ?? staticMagpieModels()
-        const accountAuth = account && account.type === 'api' ? accountAuths.for(account) : null
-        if (isAcpEnabled()) {
-          const acpModels = await refreshAcpCatalog(accountAuth)
-          if (acpModels && acpModels.length > 0) {
-            return magpieModelsFromCatalog(acpModels) ?? fallback
-          }
-        }
-        try {
-          const models = await refreshCatalog(accountAuth)
-          return magpieModelsFromCatalog(models ?? accountCatalogModels(accountAuth) ?? catalogModels) ?? fallback
-        } catch {
-          return magpieModelsFromCatalog(accountCatalogModels(accountAuth) ?? catalogModels) ?? fallback
-        }
-      },
+      models: createProviderModels(),
     },
   }
 }
@@ -438,7 +576,10 @@ export const _internal = {
   accountAuths,
   refreshCatalog,
   refreshAcpCatalog,
+  createProviderModels,
   createRouterFetch,
+  initialMagpieModels,
+  resetCatalogMemory,
   get catalogModels() {
     return catalogModels
   },

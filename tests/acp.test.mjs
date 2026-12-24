@@ -1,7 +1,19 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
+
+const cacheTmpDir = mkdtempSync(path.join(os.tmpdir(), 'magpie-qwen4-acp-cache-'))
+const prevCatalogCacheEnv = process.env.MAGPIE_QWEN_CATALOG_CACHE
+process.env.MAGPIE_QWEN_CATALOG_CACHE = path.join(cacheTmpDir, 'catalog-cache.json')
+test.after(() => {
+  if (prevCatalogCacheEnv === undefined) delete process.env.MAGPIE_QWEN_CATALOG_CACHE
+  else process.env.MAGPIE_QWEN_CATALOG_CACHE = prevCatalogCacheEnv
+  rmSync(cacheTmpDir, { recursive: true, force: true })
+})
 import * as acp from '../src/acp.mjs'
 const {
   ACP_DESCRIPTION_NOTE,

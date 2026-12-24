@@ -1,7 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { CATALOG_PATH, CHAT_CATALOG_PATH, contextWindowsFromChatCatalog, fetchChatContextWindows, fetchModelCatalog, modelsFromCatalog, reasoningEffortsFrom } from '../src/catalog.mjs'
 import { _internal } from '../index.mjs'
+
+const cacheTmpDir = mkdtempSync(path.join(os.tmpdir(), 'magpie-qwen4-cat-cache-'))
+const prevCatalogCacheEnv = process.env.MAGPIE_QWEN_CATALOG_CACHE
+process.env.MAGPIE_QWEN_CATALOG_CACHE = path.join(cacheTmpDir, 'catalog-cache.json')
+test.after(() => {
+  if (prevCatalogCacheEnv === undefined) delete process.env.MAGPIE_QWEN_CATALOG_CACHE
+  else process.env.MAGPIE_QWEN_CATALOG_CACHE = prevCatalogCacheEnv
+  rmSync(cacheTmpDir, { recursive: true, force: true })
+})
 
 const payload = {
   qcode: [

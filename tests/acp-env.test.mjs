@@ -11,6 +11,15 @@ import { QoderPatAuth } from '../src/accounts.mjs'
 import { QoderAuth } from '../src/qoder-auth.mjs'
 import { _internal } from '../index.mjs'
 
+const cacheTmpDir = mkdtempSync(path.join(os.tmpdir(), 'magpie-qwen4-acp-env-cache-'))
+const prevCatalogCacheEnv = process.env.MAGPIE_QWEN_CATALOG_CACHE
+process.env.MAGPIE_QWEN_CATALOG_CACHE = path.join(cacheTmpDir, 'catalog-cache.json')
+test.after(() => {
+  if (prevCatalogCacheEnv === undefined) delete process.env.MAGPIE_QWEN_CATALOG_CACHE
+  else process.env.MAGPIE_QWEN_CATALOG_CACHE = prevCatalogCacheEnv
+  rmSync(cacheTmpDir, { recursive: true, force: true })
+})
+
 /** 构造可控的假子进程；记录 spawn 时的 env 并应答 ACP 握手。 */
 function makeFakeChild(onRequest) {
   const child = new EventEmitter()
